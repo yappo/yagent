@@ -168,6 +168,7 @@ type MutationRecord struct {
 }
 
 type ToolExecutionRecord struct {
+	ObservedPaths       []string             `json:"observed_paths,omitempty"`
 	ID                  string               `json:"id"`
 	SessionID           string               `json:"session_id,omitempty"`
 	ToolName            string               `json:"tool_name"`
@@ -281,6 +282,7 @@ type WorkUnit struct {
 }
 
 type RunState struct {
+	SingleWorker        bool                 `json:"single_worker,omitempty"`
 	ID                  string               `json:"id"`
 	RootRunID           string               `json:"root_run_id"`
 	ConversationID      ConversationID       `json:"conversation_id"`

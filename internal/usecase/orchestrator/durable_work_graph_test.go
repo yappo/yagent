@@ -2,11 +2,62 @@ package orchestrator
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	"yagent/internal/domain"
 )
+
+type pausedRenewalStore struct {
+	domain.DurableWorkflowStore
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *pausedRenewalStore) CommitWorkflowSnapshot(ctx context.Context, rev int64, snapshot domain.WorkflowSnapshot) error {
+	s.once.Do(func() { close(s.started) })
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.release:
+		return s.DurableWorkflowStore.CommitWorkflowSnapshot(ctx, rev, snapshot)
+	}
+}
+
+func TestHeartbeatShutdownCompletesInFlightRenewal(t *testing.T) {
+	snapshot := durableReadySnapshot(t)
+	store := &coordinatorWorkflowStore{snapshot: snapshot, hasSnapshot: true}
+	service := newTestService(Dependencies{WorkflowStore: store}, Config{WorkerID: "worker", WorkflowLeaseDuration: 300 * time.Millisecond, MaxParallelAgents: 1})
+	ctx := context.Background()
+	batch, err := service.claimAndStartDurableBatch(ctx, snapshot.Workflow.ID, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused := &pausedRenewalStore{DurableWorkflowStore: store, started: make(chan struct{}), release: make(chan struct{})}
+	service.workflows.store = paused
+	stop := service.startDurableLeaseHeartbeat(ctx, snapshot.Workflow.ID, batch.Credentials)
+	select {
+	case <-paused.started:
+	case <-time.After(3 * time.Second):
+		close(paused.release)
+		_ = stop()
+		t.Fatal("renewal did not start")
+	}
+	result := make(chan error, 1)
+	go func() { result <- stop() }()
+	select {
+	case err := <-result:
+		close(paused.release)
+		t.Fatalf("stopped a pending commit: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+	close(paused.release)
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestBlockingWorkUnitCommandsPropagatesDeclaredClosure(t *testing.T) {
 	snapshot := durableDependencySnapshot(t)
@@ -31,8 +82,10 @@ func TestBlockingWorkUnitCommandsPropagatesDeclaredClosure(t *testing.T) {
 func TestClaimAndStartDurableBatchCommitsExecutingUnits(t *testing.T) {
 	snapshot := durableReadySnapshot(t)
 	store := &coordinatorWorkflowStore{snapshot: snapshot, hasSnapshot: true}
-	service := newTestService(nil, nil, nil, Config{
-		WorkflowStore: store, WorkerID: "worker-1", WorkflowLeaseDuration: 10 * time.Minute, MaxParallelAgents: 2,
+	service := newTestService(Dependencies{WorkflowStore: store}, Config{
+		WorkerID:              "worker-1",
+		WorkflowLeaseDuration: 10 * time.Minute,
+		MaxParallelAgents:     2,
 	})
 
 	batch, err := service.claimAndStartDurableBatch(context.Background(), snapshot.Workflow.ID, durableGraphTime.Add(time.Minute))
@@ -52,8 +105,10 @@ func TestClaimAndStartDurableBatchCommitsExecutingUnits(t *testing.T) {
 
 func TestClaimAndStartDurableBatchTakesOverExpiredReadOnlyLease(t *testing.T) {
 	snapshot := durableReadySnapshot(t)
-	first := newTestService(nil, nil, nil, Config{WorkflowStore: &coordinatorWorkflowStore{snapshot: snapshot, hasSnapshot: true}, WorkerID: "worker-1", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 1})
-	store := first.config.WorkflowStore.(*coordinatorWorkflowStore)
+	first := newTestService(Dependencies{
+		WorkflowStore: &coordinatorWorkflowStore{snapshot: snapshot, hasSnapshot: true},
+	}, Config{WorkerID: "worker-1", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 1})
+	store := first.workflows.store.(*coordinatorWorkflowStore)
 	batch, err := first.claimAndStartDurableBatch(context.Background(), snapshot.Workflow.ID, durableGraphTime.Add(time.Second))
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +118,7 @@ func TestClaimAndStartDurableBatchTakesOverExpiredReadOnlyLease(t *testing.T) {
 		t.Fatal("first worker did not acquire a lease")
 	}
 
-	second := newTestService(nil, nil, nil, Config{WorkflowStore: store, WorkerID: "worker-2", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 1})
+	second := newTestService(Dependencies{WorkflowStore: store}, Config{WorkerID: "worker-2", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 1})
 	takeover, err := second.claimAndStartDurableBatch(context.Background(), snapshot.Workflow.ID, firstUnit.Lease.ExpiresAt)
 	if err != nil {
 		t.Fatalf("expired lease takeover error = %v", err)
@@ -101,7 +156,7 @@ func TestClaimAndStartDurableBatchStopsExpiredMutatingExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := &coordinatorWorkflowStore{snapshot: snapshot, hasSnapshot: true}
-	service := newTestService(nil, nil, nil, Config{WorkflowStore: store, WorkerID: "worker-2", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 1})
+	service := newTestService(Dependencies{WorkflowStore: store}, Config{WorkerID: "worker-2", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 1})
 	batch, err := service.claimAndStartDurableBatch(context.Background(), snapshot.Workflow.ID, lease.ExpiresAt)
 	if err != nil {
 		t.Fatalf("unsafe expiry reconciliation error = %v", err)
@@ -115,7 +170,7 @@ func TestClaimAndStartDurableBatchStopsExpiredMutatingExecution(t *testing.T) {
 func TestRenewDurableWorkBatchExtendsCommittedLease(t *testing.T) {
 	snapshot := durableReadySnapshot(t)
 	store := &coordinatorWorkflowStore{snapshot: snapshot, hasSnapshot: true}
-	service := newTestService(nil, nil, nil, Config{WorkflowStore: store, WorkerID: "worker-1", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 1})
+	service := newTestService(Dependencies{WorkflowStore: store}, Config{WorkerID: "worker-1", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 1})
 	batch, err := service.claimAndStartDurableBatch(context.Background(), snapshot.Workflow.ID, durableGraphTime.Add(time.Second))
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +192,11 @@ func TestRenewDurableWorkBatchExtendsCommittedLease(t *testing.T) {
 func TestDurableLeaseHeartbeatRenewsBeforeShortLeaseExpires(t *testing.T) {
 	snapshot := durableReadySnapshot(t)
 	store := &coordinatorWorkflowStore{snapshot: snapshot, hasSnapshot: true}
-	service := newTestService(nil, nil, nil, Config{WorkflowStore: store, WorkerID: "worker-heartbeat", WorkflowLeaseDuration: 90 * time.Millisecond, MaxParallelAgents: 1})
+	service := newTestService(Dependencies{WorkflowStore: store}, Config{
+		WorkerID:              "worker-heartbeat",
+		WorkflowLeaseDuration: 90 * time.Millisecond,
+		MaxParallelAgents:     1,
+	})
 	batch, err := service.claimAndStartDurableBatch(context.Background(), snapshot.Workflow.ID, time.Now())
 	if err != nil {
 		t.Fatal(err)

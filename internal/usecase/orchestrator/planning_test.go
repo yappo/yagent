@@ -11,7 +11,7 @@ import (
 
 func TestPlannerDecisionSchemaUsesPhaseConstrainedAgentEnums(t *testing.T) {
 	inventory := plannerDecisionTestInventory()
-	schema := plannerDecisionSchema(inventory)
+	schema := plannerDecisionSchema(inventory, false, nil)
 	properties := schema["properties"].(map[string]any)
 	primary := properties["primary_agent_id"].(map[string]any)["enum"].([]string)
 	preparation := properties["preparation_agent_ids"].(map[string]any)["items"].(map[string]any)["enum"].([]string)
@@ -27,7 +27,7 @@ func TestPlannerDecisionSchemaUsesPhaseConstrainedAgentEnums(t *testing.T) {
 func TestExecutionPlanFromPlannerDecisionDerivesRuntimeOwnedGraph(t *testing.T) {
 	plan, err := executionPlanFromPlannerDecision(plannerDecision{
 		TaskKind: domain.TaskKindMutate, PrimaryAgentID: "coder", PreparationAgentIDs: []string{"researcher"},
-	}, plannerDecisionTestInventory())
+	}, plannerDecisionTestInventory(), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,14 +42,46 @@ func TestExecutionPlanFromPlannerDecisionDerivesRuntimeOwnedGraph(t *testing.T) 
 	}
 }
 
+func TestSingleWorkerPlansOneIndependentCheckForAnEdit(t *testing.T) {
+	inventory := append(plannerDecisionTestInventory(), domain.AgentInventoryEntry{
+		AgentID: "reviewer", ReadOnly: true, TaskKinds: []domain.TaskKind{domain.TaskKindReview},
+		PreferredPhases: []domain.RunPhase{domain.RunPhaseVerify},
+	})
+	decision := plannerDecision{TaskKind: domain.TaskKindMutate, PrimaryAgentID: "coder", PreparationAgentIDs: []string{"researcher"}}
+	plan, err := executionPlanFromPlannerDecision(decision, inventory, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Preparation) != 0 || len(plan.Verify) != 1 || plan.Verify[0].AgentID != "tester" {
+		t.Fatalf("unexpected local plan: %+v", plan)
+	}
+}
+
+func TestLocalManagerAssignsResearchToResearcher(t *testing.T) {
+	inventory := plannerDecisionTestInventory()
+	for i := range inventory {
+		if inventory[i].AgentID == "researcher" {
+			inventory[i].TaskKinds = []domain.TaskKind{domain.TaskKindResearch}
+		}
+	}
+	plan, err := executionPlanFromPlannerDecision(plannerDecision{TaskKind: domain.TaskKindResearch, PrimaryAgentID: "manager"}, inventory, true)
+	if err != nil || plan.Primary.AgentID != "researcher" {
+		t.Fatalf("plan=%+v err=%v", plan, err)
+	}
+}
+
 func TestRunPlanPhaseRejectsInvalidOutputWithoutRepairCall(t *testing.T) {
 	model := &fakeModelClient{responses: map[string][]domain.ModelResponse{
 		"planner": {{Message: domain.Message{Role: domain.RoleAssistant, Content: `{"version":"v1","task_kind":"research","plan":{"agent_id":"researcher"}}`}}},
 	}}
-	service := newTestService(model, &fakeToolExecutor{}, fakeCatalog{agents: map[string]domain.AgentSpec{
-		"manager": {ID: "manager", Mode: domain.AgentModeManager},
-		"planner": {ID: "planner", Mode: domain.AgentModeTool, ReadOnly: true},
-	}}, Config{})
+	service := newTestService(Dependencies{
+		Model: model,
+		Tools: &fakeToolExecutor{},
+		Agents: fakeCatalog{agents: map[string]domain.AgentSpec{
+			"manager": {ID: "manager", Mode: domain.AgentModeManager},
+			"planner": {ID: "planner", Mode: domain.AgentModeTool, ReadOnly: true},
+		}},
+	}, Config{})
 	now := time.Now()
 	run := &domain.RunState{ID: "run-plan-reject", RootRunID: "run-plan-reject", Status: domain.RunStatusRunning, Messages: []domain.Message{{Role: domain.RoleUser, Content: "inspect the repo"}}, CreatedAt: now, UpdatedAt: now}
 	inventory := []domain.AgentInventoryEntry{

@@ -11,10 +11,6 @@ import (
 	"yagent/internal/domain"
 )
 
-func shouldBypassPlanner(prompt string) bool {
-	return strings.TrimSpace(prompt) == ""
-}
-
 func (s *Service) buildAgentInventory() []domain.AgentInventoryEntry {
 	agents := s.catalog.List()
 	sort.Slice(agents, func(i, j int) bool {
@@ -275,21 +271,22 @@ func prettyJSON(value any) string {
 }
 
 type plannerDecision struct {
-	TaskKind            domain.TaskKind `json:"task_kind"`
-	PrimaryAgentID      string          `json:"primary_agent_id"`
-	PreparationAgentIDs []string        `json:"preparation_agent_ids"`
+	SourceChecks        map[string]string `json:"source_checks,omitempty"`
+	TaskKind            domain.TaskKind   `json:"task_kind"`
+	PrimaryAgentID      string            `json:"primary_agent_id"`
+	PreparationAgentIDs []string          `json:"preparation_agent_ids"`
 }
 
-func plannerOutputContract(inventory []domain.AgentInventoryEntry) map[string]any {
+func plannerOutputContract(schema map[string]any) map[string]any {
 	return map[string]any{
 		"type":   "json_schema",
 		"name":   "planner_decision",
-		"schema": plannerDecisionSchema(inventory),
+		"schema": schema,
 		"strict": true,
 		"notes": []string{
 			"Return strict JSON only.",
 			"Choose only from the agent ids allowed by each schema enum.",
-			"Use an empty preparation_agent_ids array when preparation is unnecessary.",
+			"Omit optional preparation when the primary agent can complete the task.",
 		},
 	}
 }
@@ -323,11 +320,11 @@ func repairOutputContract() map[string]any {
 	}
 }
 
-func plannerDecisionResponseFormat(inventory []domain.AgentInventoryEntry) *domain.ResponseFormat {
+func plannerDecisionResponseFormat(inventory []domain.AgentInventoryEntry, singleWorker bool, candidates []string) *domain.ResponseFormat {
 	return &domain.ResponseFormat{
 		Type:   "json_schema",
 		Name:   "planner_decision",
-		Schema: plannerDecisionSchema(inventory),
+		Schema: plannerDecisionSchema(inventory, singleWorker, candidates),
 		Strict: true,
 	}
 }
@@ -350,27 +347,34 @@ func finalResponseResponseFormat() *domain.ResponseFormat {
 	}
 }
 
-func plannerDecisionSchema(inventory []domain.AgentInventoryEntry) map[string]any {
-	primaryIDs := plannerAgentIDs(inventory, false)
-	preparationIDs := plannerAgentIDs(inventory, true)
-	preparationItems := map[string]any{"type": "string"}
-	if len(preparationIDs) > 0 {
-		preparationItems = enumSchema(preparationIDs, "Read-only preparation agent id.")
+func plannerDecisionSchema(inventory []domain.AgentInventoryEntry, singleWorker bool, candidates []string) map[string]any {
+	properties := map[string]any{
+		"task_kind":        enumSchema([]string{"unknown", "casual", "question", "research", "docs", "review", "test", "mutate"}, "Classified task kind."),
+		"primary_agent_id": enumSchema(plannerAgentIDs(inventory, false), "Execute-capable primary agent id."),
 	}
-	preparation := arraySchema(preparationItems, "Optional read-only preparation agents.")
-	if len(preparationIDs) == 0 {
-		preparation["maxItems"] = 0
+	required := []string{"task_kind", "primary_agent_id"}
+	if singleWorker && len(candidates) > 0 {
+		checks := make(map[string]any, len(candidates))
+		for _, name := range candidates {
+			checks[name] = enumSchema([]string{"fs_read", "fs_list", "omit"}, "Select the observation the user explicitly requests for this source. Read files, list directories. Omit examples, destinations, excluded paths, and paths unrelated to inspection.")
+		}
+		properties["source_checks"] = map[string]any{"type": "object", "properties": checks, "required": candidates, "additionalProperties": false}
+		required = append(required, "source_checks")
 	}
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"task_kind":             enumSchema([]string{"unknown", "casual", "question", "research", "docs", "review", "test", "mutate"}, "Classified task kind."),
-			"primary_agent_id":      enumSchema(primaryIDs, "Execute-capable primary agent id."),
-			"preparation_agent_ids": preparation,
-		},
-		"required":             []string{"task_kind", "primary_agent_id", "preparation_agent_ids"},
-		"additionalProperties": false,
+	if !singleWorker {
+		ids := plannerAgentIDs(inventory, true)
+		items := map[string]any{"type": "string"}
+		if len(ids) > 0 {
+			items = enumSchema(ids, "Read-only preparation agent id.")
+		}
+		preparation := arraySchema(items, "Optional read-only preparation agents.")
+		if len(ids) == 0 {
+			preparation["maxItems"] = 0
+		}
+		properties["preparation_agent_ids"] = preparation
+		required = append(required, "preparation_agent_ids")
 	}
+	return map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false}
 }
 
 func plannerAgentIDs(inventory []domain.AgentInventoryEntry, readOnly bool) []string {
@@ -576,13 +580,26 @@ func parsePlannerDecision(content string) (plannerDecision, error) {
 	return decision, nil
 }
 
-func executionPlanFromPlannerDecision(decision plannerDecision, inventory []domain.AgentInventoryEntry) (*domain.ExecutionPlan, error) {
+func executionPlanFromPlannerDecision(decision plannerDecision, inventory []domain.AgentInventoryEntry, singleWorker bool) (*domain.ExecutionPlan, error) {
 	plan := &domain.ExecutionPlan{
 		TaskKind: decision.TaskKind,
 		Primary:  domain.PlannedAgentAssignment{AgentID: strings.TrimSpace(decision.PrimaryAgentID), Reason: "Execute the root user goal."},
 	}
-	for _, agentID := range uniqueStrings(decision.PreparationAgentIDs) {
-		plan.Preparation = append(plan.Preparation, domain.PlannedAgentAssignment{AgentID: agentID, Reason: "Collect bounded read-only evidence."})
+	if singleWorker {
+		// A manager cannot delegate in this mode. If a specialist can do
+		// the classified work directly, assign the execution unit to it.
+		if plan.Primary.AgentID == "manager" && plan.TaskKind != domain.TaskKindCasual && plan.TaskKind != domain.TaskKindQuestion && plan.TaskKind != domain.TaskKindUnknown {
+			if specialist := selectFallbackAgent(inventory, plan.TaskKind, domain.RunPhaseExecute, plan.TaskKind == domain.TaskKindMutate); specialist != "" {
+				plan.Primary.AgentID = specialist
+			}
+		}
+		if plan.TaskKind == domain.TaskKindMutate {
+			plan.Verify = defaultVerifyAssignments(domain.TaskKindTest, inventory)
+		}
+	} else {
+		for _, agentID := range uniqueStrings(decision.PreparationAgentIDs) {
+			plan.Preparation = append(plan.Preparation, domain.PlannedAgentAssignment{AgentID: agentID, Reason: "Collect bounded read-only evidence."})
+		}
 	}
 	if err := validateAndNormalizeExecutionPlan(plan, inventory); err != nil {
 		return nil, err
@@ -883,19 +900,6 @@ func markPlanNodeStatus(run *domain.RunState, phase domain.RunPhase, agentID str
 		}
 		run.Plan[idx].Status = status
 	}
-}
-
-func directConversationPlan(prompt string) *domain.ExecutionPlan {
-	plan := &domain.ExecutionPlan{
-		Version:  "v1",
-		Mode:     "direct",
-		TaskKind: domain.TaskKindCasual,
-		Summary:  "Obvious casual turn; answer directly with manager.",
-		Primary:  domain.PlannedAgentAssignment{AgentID: "manager", Reason: "Reply directly to the user."},
-		Source:   "local_bypass",
-	}
-	plan.Steps = plannedStepsFromExecutionPlan(plan)
-	return plan
 }
 
 func disabledHarnessExecutionPlan(prompt string) *domain.ExecutionPlan {

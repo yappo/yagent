@@ -86,6 +86,8 @@ func NewMoveTool(paths *policy.PathPolicy, engine domain.PolicyEngine, approver 
 	return &moveTool{paths: paths, engine: engine, approver: approver}
 }
 
+const defaultReadBytes = 4096
+
 func (t *readTool) Definition() domain.ToolDefinition {
 	return domain.ToolDefinition{
 		Name:             "fs_read",
@@ -98,21 +100,22 @@ func (t *readTool) Definition() domain.ToolDefinition {
 			"properties": map[string]any{
 				"path":        stringSchema("読み取るファイルパス"),
 				"offset":      numberSchema("読み取り開始バイト位置"),
-				"limit_bytes": numberSchema("最大読み取りバイト数"),
+				"limit_bytes": numberSchema("最大読み取りバイト数。既定 4096。続きは返却された offset を指定"),
 			},
 			"required": []string{"path"},
 		},
 		Metadata: map[string]any{"category": "fs"},
 		Semantics: domain.ToolSemantics{
-			Class:           domain.ToolClassObserve,
-			ReusePolicy:     domain.ToolReuseOnSuccess,
-			DuplicatePolicy: domain.ToolDuplicateSuppressInflight,
-			Freshness:       domain.ToolFreshnessPolicy{Strategy: domain.ToolFreshnessReadSet},
-			SideEffectClass: domain.SideEffectNone,
-			Source:          "fs",
-			ReadPathArgs:    []string{"path"},
-			IdentityArgs:    []string{"path", "offset", "limit_bytes"},
-			SourceLimit:     8,
+			Class:            domain.ToolClassObserve,
+			ReusePolicy:      domain.ToolReuseOnSuccess,
+			DuplicatePolicy:  domain.ToolDuplicateSuppressInflight,
+			Freshness:        domain.ToolFreshnessPolicy{Strategy: domain.ToolFreshnessReadSet},
+			SideEffectClass:  domain.SideEffectNone,
+			Source:           "fs",
+			ReadPathArgs:     []string{"path"},
+			IdentityArgs:     []string{"path", "offset", "limit_bytes"},
+			IdentityDefaults: map[string]any{"offset": 0, "limit_bytes": defaultReadBytes},
+			SourceLimit:      8,
 		},
 	}
 }
@@ -120,7 +123,7 @@ func (t *readTool) Definition() domain.ToolDefinition {
 func (t *writeTool) Definition() domain.ToolDefinition {
 	return domain.ToolDefinition{
 		Name:             "fs_write",
-		Description:      "指定したファイルを書き込みます。create と overwrite を明示してください。",
+		Description:      "ファイル全体を書き込みます。既存ファイルを更新するなら create=false, overwrite=true、新規作成なら create=true, overwrite=false を指定します。",
 		CapabilityGroup:  "fs_write",
 		Risk:             "high",
 		RequiresApproval: true,
@@ -133,7 +136,7 @@ func (t *writeTool) Definition() domain.ToolDefinition {
 				"create":    boolSchema("存在しない場合に新規作成する"),
 				"overwrite": boolSchema("既存ファイルを上書きする"),
 			},
-			"required": []string{"path", "content"},
+			"required": []string{"path", "content", "create", "overwrite"},
 		},
 		Metadata: map[string]any{"category": "fs"},
 		Semantics: domain.ToolSemantics{
@@ -302,34 +305,42 @@ func (t *readTool) Execute(ctx context.Context, call domain.ToolCall) domain.Too
 	}
 
 	offset := intArg(call.Arguments, "offset", 0)
-	limit := intArg(call.Arguments, "limit_bytes", 64*1024)
+	limit := intArg(call.Arguments, "limit_bytes", defaultReadBytes)
 	if offset < 0 || offset > len(data) {
 		return failure(call, "offset が範囲外です")
 	}
 	if limit <= 0 {
-		limit = 64 * 1024
+		limit = defaultReadBytes
 	}
-	end := offset + limit
-	if end > len(data) {
-		end = len(data)
+	if offset < len(data) && !utf8.RuneStart(data[offset]) {
+		return failure(call, "offset must be a UTF-8 character boundary")
 	}
-
-	return success(call, string(data[offset:end]))
+	end := offset + min(limit, len(data)-offset)
+	for end < len(data) && !utf8.RuneStart(data[end]) {
+		end++
+	}
+	output := string(data[offset:end])
+	if end < len(data) {
+		output += fmt.Sprintf("\n[fs_read: bytes %d..%d of %d; next offset=%d]", offset, end, len(data), end)
+	}
+	result := success(call, output)
+	result.ObservedPaths = t.paths.RepositoryPaths(resolved)
+	return result
 }
 
 func (t *writeTool) Execute(ctx context.Context, call domain.ToolCall) domain.ToolResult {
 	path, ok := stringArg(call.Arguments, "path")
 	if !ok {
-		return failure(call, "path パラメータが必要です")
+		return failure(call, "path パラメータが必要です").BeforeExecution()
 	}
 	content, ok := stringArg(call.Arguments, "content")
 	if !ok {
-		return failure(call, "content パラメータが必要です")
+		return failure(call, "content パラメータが必要です").BeforeExecution()
 	}
 
 	resolved, err := t.paths.ResolveWritableFile(path)
 	if err != nil {
-		return failure(call, err.Error())
+		return failure(call, err.Error()).BeforeExecution()
 	}
 
 	var before []byte
@@ -338,27 +349,27 @@ func (t *writeTool) Execute(ctx context.Context, call domain.ToolCall) domain.To
 	create := boolArg(call.Arguments, "create", false)
 	overwrite := boolArg(call.Arguments, "overwrite", false)
 	if statErr == nil && !overwrite {
-		return failure(call, "既存ファイルを上書きするには overwrite=true が必要です")
+		return failure(call, "既存ファイルを上書きするには overwrite=true が必要です").BeforeExecution()
 	}
 	if statErr == nil && info.IsDir() {
-		return failure(call, "ディレクトリは fs_write で上書きできません")
+		return failure(call, "ディレクトリは fs_write で上書きできません").BeforeExecution()
 	}
 	if os.IsNotExist(statErr) && !create {
-		return failure(call, "新規ファイルを作成するには create=true が必要です")
+		return failure(call, "新規ファイルを作成するには create=true が必要です").BeforeExecution()
 	}
 	if statErr != nil && !os.IsNotExist(statErr) {
-		return failure(call, statErr.Error())
+		return failure(call, statErr.Error()).BeforeExecution()
 	}
 	if statErr == nil {
 		beforeExists = true
 		before, err = os.ReadFile(resolved)
 		if err != nil {
-			return failure(call, fmt.Sprintf("failed to read existing file %s: %v", resolved, err))
+			return failure(call, fmt.Sprintf("failed to read existing file %s: %v", resolved, err)).BeforeExecution()
 		}
 	}
 
 	if err := authorizeWrite(ctx, t.engine, t.approver, call, resolved, before, beforeExists, content); err != nil {
-		return failure(call, err.Error())
+		return failure(call, err.Error()).BeforeExecution()
 	}
 
 	if err := os.WriteFile(resolved, []byte(content), 0o644); err != nil {
@@ -503,7 +514,7 @@ func (t *listTool) Execute(ctx context.Context, call domain.ToolCall) domain.Too
 		summary.Truncated = true
 	}
 
-	return marshalSuccess(call, listResult{
+	result := marshalSuccess(call, listResult{
 		Root: root,
 		Request: listRequest{
 			Path:          path,
@@ -514,6 +525,12 @@ func (t *listTool) Execute(ctx context.Context, call domain.ToolCall) domain.Too
 		Summary: summary,
 		Entries: results,
 	})
+	observed := []string{root}
+	for _, entry := range results {
+		observed = append(observed, filepath.Join(root, entry.Path))
+	}
+	result.ObservedPaths = t.paths.RepositoryPaths(observed...)
+	return result
 }
 
 func (t *statTool) Execute(ctx context.Context, call domain.ToolCall) domain.ToolResult {
@@ -543,21 +560,23 @@ func (t *statTool) Execute(ctx context.Context, call domain.ToolCall) domain.Too
 		"is_dir":      info.IsDir(),
 		"is_symlink":  info.Mode()&os.ModeSymlink != 0,
 	}
-	return marshalSuccess(call, result)
+	reply := marshalSuccess(call, result)
+	reply.ObservedPaths = t.paths.RepositoryPaths(resolved)
+	return reply
 }
 
 func (t *removeTool) Execute(ctx context.Context, call domain.ToolCall) domain.ToolResult {
 	path, ok := stringArg(call.Arguments, "path")
 	if !ok {
-		return failure(call, "path パラメータが必要です")
+		return failure(call, "path パラメータが必要です").BeforeExecution()
 	}
 	if err := authorize(ctx, t.engine, t.approver, call); err != nil {
-		return failure(call, err.Error())
+		return failure(call, err.Error()).BeforeExecution()
 	}
 
 	resolved, kind, err := t.paths.EnsureRemovable(path, boolArg(call.Arguments, "recursive", false))
 	if err != nil {
-		return failure(call, err.Error())
+		return failure(call, err.Error()).BeforeExecution()
 	}
 	if kind == "directory" {
 		if err := os.RemoveAll(resolved); err != nil {
@@ -574,19 +593,19 @@ func (t *removeTool) Execute(ctx context.Context, call domain.ToolCall) domain.T
 func (t *moveTool) Execute(ctx context.Context, call domain.ToolCall) domain.ToolResult {
 	src, ok := stringArg(call.Arguments, "source_path")
 	if !ok {
-		return failure(call, "source_path パラメータが必要です")
+		return failure(call, "source_path パラメータが必要です").BeforeExecution()
 	}
 	dst, ok := stringArg(call.Arguments, "destination_path")
 	if !ok {
-		return failure(call, "destination_path パラメータが必要です")
+		return failure(call, "destination_path パラメータが必要です").BeforeExecution()
 	}
 	if err := authorize(ctx, t.engine, t.approver, call); err != nil {
-		return failure(call, err.Error())
+		return failure(call, err.Error()).BeforeExecution()
 	}
 
 	resolvedSrc, resolvedDst, err := t.paths.ResolveMove(src, dst)
 	if err != nil {
-		return failure(call, err.Error())
+		return failure(call, err.Error()).BeforeExecution()
 	}
 	if err := os.Rename(resolvedSrc, resolvedDst); err != nil {
 		return failure(call, err.Error())

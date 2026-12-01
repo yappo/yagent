@@ -68,8 +68,8 @@ func (m *model) cachedHeaderView() string {
 	}
 	m.headerCache.key = key
 	modelLine := fmt.Sprintf("profile=%s  model=%s  stream=%s  theme=%s", m.profileDisplayLabel(), m.modelDisplayLabel(), m.streamingDisplayLabel(), m.themeDisplayLabel())
-	if m.defaultModel != "" && m.modelOverride == "" {
-		modelLine += "  default=" + m.defaultModel
+	if m.session.DefaultModel != "" && m.modelOverride == "" {
+		modelLine += "  default=" + m.session.DefaultModel
 	}
 	if m.conversationID != "" {
 		modelLine += "  conversation=" + string(m.conversationID)

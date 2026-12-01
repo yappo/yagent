@@ -55,11 +55,14 @@ func TestDurableToolActionCommitsIntentBeforeEffect(t *testing.T) {
 	store, invocation := newActionWorkflowStore(t)
 	var executions int
 	var executionContext domain.DurableActionExecutionContext
-	service := newTestService(nil, &fakeToolExecutor{exec: func(ctx context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
-		executions++
-		executionContext, _ = domain.DurableActionExecutionContextFrom(ctx)
-		return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "observed"}
-	}}, nil, Config{WorkflowStore: store})
+	service := newTestService(Dependencies{
+		Tools: &fakeToolExecutor{exec: func(ctx context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
+			executions++
+			executionContext, _ = domain.DurableActionExecutionContextFrom(ctx)
+			return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "observed"}
+		}},
+		WorkflowStore: store,
+	}, Config{})
 
 	result, _, reused, err := service.executeDurableToolAction(context.Background(), invocation, observeToolSpec())
 	if err != nil {
@@ -89,10 +92,13 @@ func TestDurableToolActionDoesNotExecuteWhenStartCommitFails(t *testing.T) {
 	store.failCommit = 2
 	store.failErr = errors.New("start commit unavailable")
 	var executions int
-	service := newTestService(nil, &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
-		executions++
-		return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "must not run"}
-	}}, nil, Config{WorkflowStore: store})
+	service := newTestService(Dependencies{
+		Tools: &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
+			executions++
+			return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "must not run"}
+		}},
+		WorkflowStore: store,
+	}, Config{})
 
 	_, _, _, err := service.executeDurableToolAction(context.Background(), invocation, observeToolSpec())
 	if err == nil {
@@ -109,9 +115,12 @@ func TestDurableToolActionDoesNotExecuteWhenStartCommitFails(t *testing.T) {
 func TestDurableToolActionAcceptsFutureWorkflowUpdateTime(t *testing.T) {
 	store, invocation := newActionWorkflowStore(t)
 	store.snapshot.Workflow.UpdatedAt = time.Now().Add(time.Minute)
-	service := newTestService(nil, &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
-		return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "observed"}
-	}}, nil, Config{WorkflowStore: store})
+	service := newTestService(Dependencies{
+		Tools: &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
+			return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "observed"}
+		}},
+		WorkflowStore: store,
+	}, Config{})
 
 	if _, _, _, err := service.executeDurableToolAction(context.Background(), invocation, observeToolSpec()); err != nil {
 		t.Fatalf("executeDurableToolAction() error = %v", err)
@@ -124,10 +133,13 @@ func TestDurableToolActionAcceptsFutureWorkflowUpdateTime(t *testing.T) {
 func TestDurableToolActionTerminalRetryDoesNotReexecute(t *testing.T) {
 	store, invocation := newActionWorkflowStore(t)
 	var executions int
-	service := newTestService(nil, &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
-		executions++
-		return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "stored output"}
-	}}, nil, Config{WorkflowStore: store})
+	service := newTestService(Dependencies{
+		Tools: &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
+			executions++
+			return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "stored output"}
+		}},
+		WorkflowStore: store,
+	}, Config{})
 
 	if _, _, _, err := service.executeDurableToolAction(context.Background(), invocation, observeToolSpec()); err != nil {
 		t.Fatalf("first executeDurableToolAction() error = %v", err)
@@ -173,10 +185,13 @@ func TestDurableToolActionRejectsStaleInvocationAfterTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	var executions int
-	service := newTestService(nil, &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
-		executions++
-		return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "must not execute"}
-	}}, nil, Config{WorkflowStore: store})
+	service := newTestService(Dependencies{
+		Tools: &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
+			executions++
+			return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "must not execute"}
+		}},
+		WorkflowStore: store,
+	}, Config{})
 	if _, _, _, err := service.executeDurableToolAction(context.Background(), staleInvocation, observeToolSpec()); !errors.Is(err, domain.ErrLeaseMismatch) {
 		t.Fatalf("stale invocation error = %v, want lease mismatch", err)
 	}
@@ -188,10 +203,14 @@ func TestDurableToolActionRejectsStaleInvocationAfterTakeover(t *testing.T) {
 func TestDurableToolActionMarksPersistenceFailureAmbiguous(t *testing.T) {
 	store, invocation := newActionWorkflowStore(t)
 	var executions int
-	service := newTestService(nil, &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
-		executions++
-		return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "workspace changed"}
-	}}, nil, Config{WorkflowStore: store, RuntimeStore: artifactFailingRuntimeStore{}})
+	service := newTestService(Dependencies{
+		Tools: &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
+			executions++
+			return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "workspace changed"}
+		}},
+		WorkflowStore: store,
+		RuntimeStore:  artifactFailingRuntimeStore{},
+	}, Config{})
 	spec := workspaceToolSpec(t)
 
 	_, _, _, err := service.executeDurableToolAction(context.Background(), invocation, spec)
@@ -216,10 +235,13 @@ func TestDurableToolActionMarksPersistenceFailureAmbiguous(t *testing.T) {
 func TestDurableToolActionMarksMutatingFailureAmbiguous(t *testing.T) {
 	store, invocation := newActionWorkflowStore(t)
 	var executions int
-	service := newTestService(nil, &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
-		executions++
-		return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: false, Output: "write may have partially completed"}
-	}}, nil, Config{WorkflowStore: store})
+	service := newTestService(Dependencies{
+		Tools: &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
+			executions++
+			return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: false, Output: "write may have partially completed"}
+		}},
+		WorkflowStore: store,
+	}, Config{})
 	spec := workspaceToolSpec(t)
 
 	_, _, _, err := service.executeDurableToolAction(context.Background(), invocation, spec)
@@ -239,9 +261,12 @@ func TestDurableToolActionMarksMutatingFailureAmbiguous(t *testing.T) {
 
 func TestDurableToolActionReturnsReadOnlyFailureForModelCorrection(t *testing.T) {
 	store, invocation := newActionWorkflowStore(t)
-	service := newTestService(nil, &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
-		return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: false, Output: "file not found"}
-	}}, nil, Config{WorkflowStore: store})
+	service := newTestService(Dependencies{
+		Tools: &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
+			return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: false, Output: "file not found"}
+		}},
+		WorkflowStore: store,
+	}, Config{})
 
 	result, _, _, err := service.executeDurableToolAction(context.Background(), invocation, observeToolSpec())
 	if err != nil || result.Success || result.Output != "file not found" {
@@ -256,12 +281,15 @@ func TestDurableToolActionStoresActionScopedArtifactAndWorkspacePostcondition(t 
 	store, invocation := newActionWorkflowStore(t)
 	path := filepath.Join(t.TempDir(), "output.txt")
 	spec := workspaceToolSpecAt(path)
-	service := newTestService(nil, &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
-		if err := os.WriteFile(path, []byte("after"), 0o644); err != nil {
-			return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: false, Output: err.Error()}
-		}
-		return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "written"}
-	}}, nil, Config{WorkflowStore: store})
+	service := newTestService(Dependencies{
+		Tools: &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
+			if err := os.WriteFile(path, []byte("after"), 0o644); err != nil {
+				return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: false, Output: err.Error()}
+			}
+			return domain.ToolResult{CallID: call.ID, Name: call.Name, Success: true, Output: "written"}
+		}},
+		WorkflowStore: store,
+	}, Config{})
 
 	result, _, _, err := service.executeDurableToolAction(context.Background(), invocation, spec)
 	if err != nil {
@@ -356,4 +384,26 @@ func requireSingleDurableToolAction(t *testing.T, snapshot domain.WorkflowSnapsh
 		t.Fatalf("workflow actions = %+v, want exactly one", snapshot.Actions)
 	}
 	return snapshot.Actions[0]
+}
+
+func TestRejectedTaskDoesNotBecomeAnAmbiguousEffect(t *testing.T) {
+	store, invocation := newActionWorkflowStore(t)
+	calls := 0
+	svc := newTestService(Dependencies{WorkflowStore: store, Tools: &fakeToolExecutor{exec: func(_ context.Context, _ domain.AgentSpec, call domain.ToolCall) domain.ToolResult {
+		calls++
+		return domain.ToolResult{Name: call.Name, CallID: call.ID, RejectedBeforeExecution: true, Output: "invalid task kind"}
+	}}}, Config{})
+	spec := observeToolSpec()
+	spec.semantics.SideEffectClass = domain.SideEffectProcess
+	spec.call.Name = "task_bind"
+	result, _, _, err := svc.executeDurableToolAction(context.Background(), invocation, spec)
+	action := requireSingleDurableToolAction(t, store.snapshot)
+	if err != nil || result.Success || action.Status != domain.ActionStatusFailed {
+		t.Fatalf("result=%+v action=%+v err=%v", result, action, err)
+	}
+	replay, _, _, err := svc.executeDurableToolAction(context.Background(), invocation, spec)
+	if err != nil || replay.Success || !replay.RejectedBeforeExecution || calls != 1 {
+		t.Fatalf("replay=%+v calls=%d err=%v", replay, calls, err)
+	}
+
 }

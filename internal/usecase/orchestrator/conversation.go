@@ -9,21 +9,8 @@ import (
 	"yagent/internal/domain"
 )
 
-func (s *Service) conversationStore() domain.ConversationStore {
-	if s.config.ConversationStore != nil {
-		return s.config.ConversationStore
-	}
-	if store, ok := s.config.RuntimeStore.(domain.ConversationStore); ok {
-		return store
-	}
-	if store, ok := s.config.RunStore.(domain.ConversationStore); ok {
-		return store
-	}
-	return nil
-}
-
 func (s *Service) loadConversationHistory(ctx context.Context, conversationID domain.ConversationID) ([]domain.Message, string, error) {
-	store := s.conversationStore()
+	store := s.conversations
 	if store == nil {
 		return nil, "", fmt.Errorf("conversation continuation requires a conversation store")
 	}
@@ -46,10 +33,10 @@ func (s *Service) loadConversationHistory(ctx context.Context, conversationID do
 		history = append(history, normalizeConversationMessages(turn.RequestMessages)...)
 		output := turn.OutputMessage
 		if (output.Role == "" || strings.TrimSpace(output.Content) == "") && turn.WorkflowID != "" {
-			if s.config.WorkflowStore == nil {
+			if s.workflows.store == nil {
 				return nil, "", fmt.Errorf("conversation %q turn %q has no output and no durable workflow store", conversationID, turn.ID)
 			}
-			snapshot, loadErr := s.config.WorkflowStore.LoadWorkflowSnapshot(ctx, turn.WorkflowID)
+			snapshot, loadErr := s.workflows.store.LoadWorkflowSnapshot(ctx, turn.WorkflowID)
 			if loadErr != nil {
 				return nil, "", fmt.Errorf("load conversation %q workflow %q: %w", conversationID, turn.WorkflowID, loadErr)
 			}
@@ -66,7 +53,7 @@ func (s *Service) loadConversationHistory(ctx context.Context, conversationID do
 }
 
 func (s *Service) recordConversationTurn(ctx context.Context, run *domain.RunState, request domain.TurnRequest, output domain.Message, events []domain.ExecutionEvent, turnErr error, startedAt time.Time) error {
-	store := s.conversationStore()
+	store := s.conversations
 	if store == nil || run == nil {
 		return nil
 	}

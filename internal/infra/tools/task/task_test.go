@@ -314,3 +314,21 @@ type nilPolicyEngine struct{}
 func (nilPolicyEngine) Evaluate(context.Context, domain.ToolCall) (domain.PolicyDecision, domain.PermissionRequest, error) {
 	return domain.PolicyRequireApproval, domain.PermissionRequest{Scope: "go:test"}, nil
 }
+
+func TestTaskDefinitionsOfferOnlyApplicableIDs(t *testing.T) {
+	catalog := fakeCatalog{items: map[string]domain.TaskDefinition{"check": {ID: "check", Kind: domain.TaskSpecKindCommand, Command: &domain.CommandTaskSpec{Command: "true"}}}}
+	run := NewRunTool(catalog, nil, nil, nil).Definition()
+	props := run.Parameters["properties"].(map[string]any)
+	ids := props["task_id"].(map[string]any)["enum"].([]string)
+	if run.Unavailable || len(ids) != 1 || ids[0] != "check" {
+		t.Fatalf("task_run schema: %+v", run)
+	}
+	bind := NewBindTool(catalog, nil, nil, nil)
+	if !bind.Definition().Unavailable {
+		t.Fatal("advertised a bind without any MCP server")
+	}
+	rejected := bind.Execute(context.Background(), domain.ToolCall{Name: "task_bind", Arguments: map[string]any{"task_id": "check"}})
+	if rejected.Success || !rejected.RejectedBeforeExecution {
+		t.Fatalf("pre-dispatch rejection: %+v", rejected)
+	}
+}

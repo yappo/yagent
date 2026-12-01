@@ -391,3 +391,20 @@ func fakeHTTPClient(handler func(*http.Request) (int, string)) *http.Client {
 		}),
 	}
 }
+
+func TestRequiredNativeToolChoiceNeedsAnOfferedTool(t *testing.T) {
+	for _, tc := range []struct {
+		required bool
+		tools    []domain.ToolDefinition
+		want     string
+	}{
+		{true, []domain.ToolDefinition{{Name: "fs_read"}}, "required"},
+		{false, []domain.ToolDefinition{{Name: "fs_read"}}, ""},
+		{true, nil, ""},
+	} {
+		req := domain.ModelRequest{RequireTool: tc.required, Tools: tc.tools}
+		if toChatRequestDTO(req).ToolChoice != tc.want || toResponsesRequestDTO(req).ToolChoice != tc.want {
+			t.Fatalf("unexpected tool choice for %+v", tc)
+		}
+	}
+}

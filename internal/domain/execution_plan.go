@@ -41,6 +41,7 @@ type PlannedStep struct {
 }
 
 type ExecutionPlan struct {
+	SourceChecks         map[string]string        `json:"source_checks,omitempty"`
 	Version              string                   `json:"version"`
 	Mode                 string                   `json:"mode"`
 	TaskKind             TaskKind                 `json:"task_kind"`

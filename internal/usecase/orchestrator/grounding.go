@@ -41,7 +41,15 @@ func groundedRepositoryPaths(run *domain.RunState) []string {
 	paths := []string{}
 	for _, artifact := range run.Artifacts {
 		switch artifact.Kind {
+		case "tool_output":
+			var payload domain.ToolOutputArtifactPayload
+			if json.Unmarshal(artifact.Payload, &payload) == nil && payload.Success {
+				paths = append(paths, payload.ObservedPaths...)
+			}
 		case "repo_map":
+			if run.SingleWorker {
+				continue
+			} // Hints from earlier turns are not evidence for this workflow.
 			var payload domain.RepoMapArtifactPayload
 			if json.Unmarshal(artifact.Payload, &payload) != nil {
 				continue
@@ -65,9 +73,46 @@ func groundedRepositoryPaths(run *domain.RunState) []string {
 	return compactPaths(paths)
 }
 
+// A denied or failed observation cannot support a completed repository inspection.
+func missingObservation(artifacts []domain.RunArtifact, required bool) string {
+	var failure string
+	for _, artifact := range artifacts {
+		if artifact.Kind != "tool_output" {
+			continue
+		}
+		var payload domain.ToolOutputArtifactPayload
+		if json.Unmarshal(artifact.Payload, &payload) != nil {
+			continue
+		}
+		if payload.Success {
+			return ""
+		}
+		failure = payload.ToolName
+	}
+	if failure == "" {
+		if required {
+			return "調査対象を確認したツールの実行記録がないため、結果を確認できませんでした。"
+		}
+		return ""
+	}
+	return "ツールによる確認がすべて失敗したため、依頼の結果を確認できませんでした。最後に失敗したツールは " + failure + " です。"
+}
+
+func missingCompletionEvidence(kind domain.TaskKind, artifacts []domain.RunArtifact) string {
+	if reason := missingObservation(artifacts, kind == domain.TaskKindResearch || kind == domain.TaskKindReview); reason != "" {
+		return reason
+	}
+	if kind == domain.TaskKindTest || kind == domain.TaskKindMutate {
+		if check, ok := latestCommandEvidence(artifacts); !ok || !check.Success {
+			return "現在の状態で成功した登録済み検査の実行記録がないため、テスト結果を確認できませんでした。"
+		}
+	}
+	return ""
+}
+
 func groundedPathKnown(claim string, known []string) bool {
 	for _, path := range known {
-		if path == claim || strings.HasPrefix(path, claim+"/") || strings.HasPrefix(path, claim+".") {
+		if path == claim || strings.HasPrefix(path, claim+"/") {
 			return true
 		}
 	}

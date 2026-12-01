@@ -16,18 +16,18 @@ func TestBuildInitialWorkflowSnapshotAndProjectLifecycle(t *testing.T) {
 	run := &domain.RunState{
 		ID: "run-1", RootRunID: "run-1", ConversationID: "conversation-1", ConversationTurnID: "turn-1", WorkflowID: "workflow-1",
 		Status: domain.RunStatusRunning, CurrentPhase: domain.RunPhasePlan, Attempt: 1, UserGoal: "answer the question", Messages: []domain.Message{{Role: domain.RoleUser, Content: "answer the question"}}, ExecutionPlan: plan,
-		Profile: "stored-profile", EnabledCapabilities: []string{"repo-read"},
+		SingleWorker: true, Profile: "stored-profile", EnabledCapabilities: []string{"repo-read"},
 		CreatedAt: createdAt, UpdatedAt: createdAt,
 	}
 	run.Artifacts = []domain.RunArtifact{newExecutionPlanArtifact(run, domain.RunPhasePlan, "manager", plan)}
 	run.WorkUnits = workUnitsFromExecutionPlan(run, plan)
 
-	seed := durableRunSeed{messages: cloneMessages(run.Messages), model: "stored-model", profile: run.Profile, capabilities: append([]string(nil), run.EnabledCapabilities...), stream: true}
+	seed := domain.WorkflowInputArtifactPayload{Messages: cloneMessages(run.Messages), Model: "stored-model", Profile: run.Profile, EnabledCapabilities: append([]string(nil), run.EnabledCapabilities...), Stream: true}
 	snapshot, err := buildInitialWorkflowSnapshot(run, seed, createdAt.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("buildInitialWorkflowSnapshot() error = %v", err)
 	}
-	if snapshot.Workflow.Revision != 1 || snapshot.Workflow.UpdatedAt != createdAt.Add(time.Minute) || len(snapshot.Workflow.InputArtifactRefs) != 1 || len(snapshot.Workflow.GraphArtifactRefs) != 1 || len(snapshot.WorkUnits) != 1 {
+	if !snapshot.Workflow.SingleWorker || snapshot.Workflow.Revision != 1 || snapshot.Workflow.UpdatedAt != createdAt.Add(time.Minute) || len(snapshot.Workflow.InputArtifactRefs) != 1 || len(snapshot.Workflow.GraphArtifactRefs) != 1 || len(snapshot.WorkUnits) != 1 {
 		t.Fatalf("unexpected initial snapshot: %+v", snapshot)
 	}
 	run.Artifacts[0].Name = "changed after snapshot"
@@ -69,7 +69,11 @@ func TestBuildInitialWorkflowSnapshotAndProjectLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	projected, err := projectRunState(snapshot)
+	// Only the plan referenced by the graph controls replay.
+	unreferencedPlan := *plan
+	unreferencedPlan.Summary = "historical planning draft"
+	snapshot.Artifacts = append(snapshot.Artifacts, newExecutionPlanArtifact(run, domain.RunPhasePlan, "planner", &unreferencedPlan))
+	projected, err := projectRunState(snapshot, seed)
 	if err != nil {
 		t.Fatalf("projectRunState() error = %v", err)
 	}
@@ -95,7 +99,25 @@ func TestBuildInitialWorkflowSnapshotRejectsMissingExecutionPlanArtifact(t *test
 		UserGoal: "answer", Messages: []domain.Message{{Role: domain.RoleUser, Content: "answer"}}, ExecutionPlan: plan, CreatedAt: createdAt, UpdatedAt: createdAt,
 	}
 	run.WorkUnits = workUnitsFromExecutionPlan(run, plan)
-	if _, err := buildInitialWorkflowSnapshot(run, durableRunSeed{messages: cloneMessages(run.Messages)}, createdAt.Add(time.Minute)); err == nil {
+	if _, err := buildInitialWorkflowSnapshot(run, domain.WorkflowInputArtifactPayload{Messages: cloneMessages(run.Messages)}, createdAt.Add(time.Minute)); err == nil {
 		t.Fatal("buildInitialWorkflowSnapshot() error = nil, want missing execution plan artifact rejection")
 	}
+}
+
+// Older stores can contain a complete plan in revision one.
+func buildInitialWorkflowSnapshot(run *domain.RunState, input domain.WorkflowInputArtifactPayload, at time.Time) (domain.WorkflowSnapshot, error) {
+	intent, err := buildWorkflowIntentSnapshot(run, input, false, at)
+	if err != nil {
+		return domain.WorkflowSnapshot{}, err
+	}
+	attachment, err := buildWorkflowPlanAttachment(intent, run, at)
+	if err != nil {
+		return domain.WorkflowSnapshot{}, err
+	}
+	planned, err := domain.AttachWorkflowPlan(intent, attachment)
+	if err != nil {
+		return domain.WorkflowSnapshot{}, err
+	}
+	planned.Workflow.Revision = 1
+	return planned, domain.ValidateWorkflowSnapshot(planned)
 }

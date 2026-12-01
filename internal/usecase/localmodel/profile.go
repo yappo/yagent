@@ -8,16 +8,19 @@ import (
 )
 
 const (
-	PresetAuto    = "auto"
-	PresetQwen36  = "qwen36"
-	PresetGemma4  = "gemma4"
-	PresetGeneric = "generic"
+	PresetAuto     = "auto"
+	PresetQwen36   = "qwen36"
+	PresetQwen36M4 = "qwen36-m4"
+	PresetQwen35M4 = "qwen35-m4"
+	PresetGemma4   = "gemma4"
+	PresetGeneric  = "generic"
 
 	DefaultQwen36Model = "Qwen/Qwen3.6-35B-A3B"
 	DefaultGemma4Model = "google/gemma-4-26b-a4b"
 )
 
 type Profile struct {
+	SingleWorker bool
 	Preset       string
 	Label        string
 	DefaultModel string
@@ -35,7 +38,7 @@ func Resolve(preset string, model string) (Profile, error) {
 
 	profile, ok := profileForPreset(preset)
 	if !ok {
-		return Profile{}, fmt.Errorf("unknown local model preset %q; use auto, qwen36, gemma4, or generic", preset)
+		return Profile{}, fmt.Errorf("unknown local model preset %q; use auto, qwen36, qwen36-m4, qwen35-m4, gemma4, or generic", preset)
 	}
 	if profile.Preset == PresetGeneric && strings.TrimSpace(model) == "" {
 		return Profile{}, fmt.Errorf("local model preset %q requires --local-model", PresetGeneric)
@@ -80,6 +83,12 @@ func normalizePreset(value string) string {
 
 func profileForPreset(preset string) (Profile, bool) {
 	switch preset {
+	case PresetQwen35M4:
+		return Profile{Preset: preset, Label: "Qwen 3.5 4B", DefaultModel: "qwen3.5-4b", SingleWorker: true, Generation: config.GenerationConfig{MaxOutputTokens: 4096, Temperature: floatPtr(0.7), TopP: floatPtr(0.8), TopK: 20, PresencePenalty: floatPtr(1.5), ReasoningEffort: "none"}}, true
+	case PresetQwen36M4:
+		profile, _ := profileForPreset(PresetQwen36)
+		profile.Preset, profile.DefaultModel, profile.SingleWorker = PresetQwen36M4, "qwen3.6-35b-a3b", true
+		return profile, true
 	case PresetQwen36:
 		return Profile{
 			Preset:       PresetQwen36,

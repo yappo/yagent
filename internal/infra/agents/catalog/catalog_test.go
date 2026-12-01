@@ -20,7 +20,7 @@ func TestBuiltInCatalogAndOverrides(t *testing.T) {
 	if !ok {
 		t.Fatalf("manager agent not found")
 	}
-	if manager.Instruction != "custom manager" {
+	if manager.Instruction != "custom manager" || manager.SingleWorkerInstruction != "" {
 		t.Fatalf("unexpected override: %q", manager.Instruction)
 	}
 }
@@ -30,6 +30,9 @@ func TestBuiltInAgentsIncludeToolDiscoveryGuidance(t *testing.T) {
 	planner, ok := catalog.Resolve("planner")
 	if !ok {
 		t.Fatalf("planner agent not found")
+	}
+	if planner.SingleWorkerInstruction == "" || strings.Contains(planner.SingleWorkerInstruction, "task_bind") {
+		t.Fatalf("local planner should only decide assignment: %q", planner.SingleWorkerInstruction)
 	}
 
 	for _, fragment := range []string{

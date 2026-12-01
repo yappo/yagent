@@ -14,64 +14,35 @@ import (
 	"yagent/internal/domain"
 )
 
-// durableRunSeed keeps request-scoped inputs outside the workflow snapshot. The
-// workflow remains authoritative for mutable execution state and artifacts.
-type durableRunSeed struct {
-	messages     []domain.Message
-	model        string
-	profile      string
-	capabilities []string
-	stream       bool
-}
-
-func (s *Service) runDurableWorkGraph(ctx context.Context, run *domain.RunState, plan *domain.ExecutionPlan, request domain.TurnRequest) (domain.AgentResult, []domain.ExecutionEvent, error) {
-	if run == nil || run.WorkflowID == "" {
-		return domain.AgentResult{}, nil, fmt.Errorf("execution graph の workflow identity がありません")
-	}
-
-	snapshot, err := s.ensureWorkflowIntent(ctx, run, request)
+// Both new turns and recovery execute the committed workflow and its stored input.
+func (s *Service) runDurableWorkGraph(ctx context.Context, run *domain.RunState, snapshot domain.WorkflowSnapshot) (domain.AgentResult, []domain.ExecutionEvent, error) {
+	seed, err := workflowInputFromSnapshot(snapshot)
 	if err != nil {
 		return domain.AgentResult{}, nil, err
 	}
-	allEvents := []domain.ExecutionEvent{}
-	if workflowIntentOnly(snapshot) && plan != nil {
-		if len(run.WorkUnits) == 0 {
-			run.WorkUnits = workUnitsFromExecutionPlan(run, plan)
-		}
-		snapshot, err = s.attachWorkflowPlan(ctx, snapshot, run, time.Now())
-		if err != nil {
-			return domain.AgentResult{}, allEvents, err
-		}
-	}
-	seed, err := durableRunSeedFromSnapshot(snapshot)
+	projected, err := projectRunState(snapshot, seed)
 	if err != nil {
-		return domain.AgentResult{}, allEvents, err
-	}
-	projected, err := durableProjectedRun(snapshot, seed)
-	if err != nil {
-		return domain.AgentResult{}, allEvents, err
+		return domain.AgentResult{}, nil, err
 	}
 	*run = *projected
-	plan = run.ExecutionPlan
-	request = domain.TurnRequest{Model: seed.model, Profile: seed.profile, Stream: seed.stream}
+	request := domain.TurnRequest{Model: seed.Model, Profile: seed.Profile, Stream: seed.Stream}
+	var allEvents []domain.ExecutionEvent
 	if workflowIntentOnly(snapshot) {
-		inventory := s.buildAgentInventory()
-		planned, events, planErr := s.runPlanPhase(ctx, run, request, inventory)
-		allEvents = append(allEvents, events...)
-		if planErr != nil {
-			return domain.AgentResult{}, allEvents, planErr
+		allEvents, err = s.planWorkflow(ctx, run, request, snapshot.Workflow.ManagerOnly)
+		if err != nil {
+			return domain.AgentResult{}, allEvents, err
 		}
 		snapshot, err = s.attachWorkflowPlan(ctx, snapshot, run, time.Now())
 		if err != nil {
 			return domain.AgentResult{}, allEvents, err
 		}
-		projected, err = durableProjectedRun(snapshot, seed)
+		projected, err = projectRunState(snapshot, seed)
 		if err != nil {
 			return domain.AgentResult{}, allEvents, err
 		}
 		*run = *projected
-		plan = planned
 	}
+	plan := run.ExecutionPlan
 	if plan == nil {
 		return domain.AgentResult{}, allEvents, fmt.Errorf("workflow %q has no projected execution plan", snapshot.Workflow.ID)
 	}
@@ -93,14 +64,14 @@ workflowLoop:
 			if err := s.settleDurableWorkflow(ctx, snapshot); err != nil {
 				return domain.AgentResult{}, allEvents, err
 			}
-			snapshot, err = s.config.WorkflowStore.LoadWorkflowSnapshot(ctx, snapshot.Workflow.ID)
+			snapshot, err = s.workflows.store.LoadWorkflowSnapshot(ctx, snapshot.Workflow.ID)
 			if err != nil {
 				return domain.AgentResult{}, allEvents, err
 			}
 			continue
 		}
 
-		batchRun, err := durableProjectedRun(snapshot, seed)
+		batchRun, err := projectRunState(snapshot, seed)
 		if err != nil {
 			return domain.AgentResult{}, allEvents, err
 		}
@@ -145,7 +116,7 @@ workflowLoop:
 		}
 	}
 
-	projected, err = durableProjectedRun(snapshot, seed)
+	projected, err = projectRunState(snapshot, seed)
 	if err != nil {
 		return domain.AgentResult{}, allEvents, err
 	}
@@ -160,23 +131,16 @@ workflowLoop:
 	return final, allEvents, nil
 }
 
-func (s *Service) ensureWorkflowIntent(ctx context.Context, run *domain.RunState, request domain.TurnRequest) (domain.WorkflowSnapshot, error) {
-	snapshot, err := s.config.WorkflowStore.LoadWorkflowSnapshot(ctx, run.WorkflowID)
-	if err == nil {
-		return snapshot, nil
+func (s *Service) createWorkflowIntent(ctx context.Context, run *domain.RunState, request domain.TurnRequest) (domain.WorkflowSnapshot, error) {
+	seed := domain.WorkflowInputArtifactPayload{
+		Messages: run.Messages, Model: request.Model, Profile: run.Profile,
+		EnabledCapabilities: run.EnabledCapabilities, Stream: request.Stream,
 	}
-	if !errors.Is(err, domain.ErrWorkflowNotFound) {
-		return domain.WorkflowSnapshot{}, err
-	}
-	seed := durableRunSeed{
-		messages: cloneMessages(run.Messages), model: request.Model, profile: fallbackString(request.Profile, run.Profile),
-		capabilities: append([]string(nil), run.EnabledCapabilities...), stream: request.Stream,
-	}
-	intent, err := buildWorkflowIntentSnapshot(run, seed, time.Now())
+	intent, err := buildWorkflowIntentSnapshot(run, seed, s.config.DisablePhaseHarness, time.Now())
 	if err != nil {
 		return domain.WorkflowSnapshot{}, err
 	}
-	return s.createWorkflowSnapshot(ctx, intent)
+	return s.workflows.create(ctx, intent)
 }
 
 func (s *Service) attachWorkflowPlan(ctx context.Context, snapshot domain.WorkflowSnapshot, run *domain.RunState, at time.Time) (domain.WorkflowSnapshot, error) {
@@ -184,7 +148,7 @@ func (s *Service) attachWorkflowPlan(ctx context.Context, snapshot domain.Workfl
 	if err != nil {
 		return domain.WorkflowSnapshot{}, err
 	}
-	return s.commitWorkflowTransition(ctx, snapshot.Workflow.ID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
+	return s.workflows.update(ctx, snapshot.Workflow.ID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
 		attachment.ExpectedRevision = current.Workflow.Revision
 		attachment.At = maxWorkflowTransitionTime(at, current.Workflow.UpdatedAt)
 		return domain.AttachWorkflowPlan(current, attachment)
@@ -232,7 +196,7 @@ func (s *Service) recoverLostDurableBatch(ctx context.Context, workflowID domain
 	if !errors.Is(heartbeatErr, domain.ErrLeaseExpired) && !errors.Is(heartbeatErr, domain.ErrLeaseMismatch) {
 		return domain.WorkflowSnapshot{}, heartbeatErr
 	}
-	current, err := s.config.WorkflowStore.LoadWorkflowSnapshot(ctx, workflowID)
+	current, err := s.workflows.store.LoadWorkflowSnapshot(ctx, workflowID)
 	if err != nil {
 		return domain.WorkflowSnapshot{}, errors.Join(heartbeatErr, err)
 	}
@@ -247,7 +211,7 @@ func (s *Service) recoverLostDurableBatch(ctx context.Context, workflowID domain
 }
 
 func (s *Service) startDurableLeaseHeartbeat(ctx context.Context, workflowID domain.WorkflowID, credentials map[domain.DurableWorkUnitID]domain.LeaseCredential) func() error {
-	heartbeatCtx, cancel := context.WithCancel(ctx)
+	stop := make(chan struct{})
 	done := make(chan error, 1)
 	interval := s.config.WorkflowLeaseDuration / 3
 	if interval <= 0 {
@@ -258,11 +222,14 @@ func (s *Service) startDurableLeaseHeartbeat(ctx context.Context, workflowID dom
 		defer ticker.Stop()
 		for {
 			select {
-			case <-heartbeatCtx.Done():
+			case <-stop:
 				done <- nil
 				return
+			case <-ctx.Done():
+				done <- ctx.Err()
+				return
 			case at := <-ticker.C:
-				if err := s.renewDurableWorkBatch(heartbeatCtx, workflowID, credentials, at); err != nil {
+				if err := s.renewDurableWorkBatch(ctx, workflowID, credentials, at); err != nil {
 					done <- fmt.Errorf("renew durable work leases: %w", err)
 					return
 				}
@@ -270,7 +237,9 @@ func (s *Service) startDurableLeaseHeartbeat(ctx context.Context, workflowID dom
 		}
 	}()
 	return func() error {
-		cancel()
+		// Let a renewal already writing its snapshot finish before committing
+		// the work unit. Normal completion must not cancel that transaction.
+		close(stop)
 		return <-done
 	}
 }
@@ -288,12 +257,12 @@ func durableWorkflowFailureReason(snapshot domain.WorkflowSnapshot) string {
 	return "no terminal outcome was produced"
 }
 
-func (s *Service) finishDurableWorkUnit(ctx context.Context, workflowID domain.WorkflowID, outcome workUnitOutcome, credential domain.LeaseCredential, plan *domain.ExecutionPlan, seed durableRunSeed, state *graphExecutionState) (domain.WorkflowSnapshot, error) {
+func (s *Service) finishDurableWorkUnit(ctx context.Context, workflowID domain.WorkflowID, outcome workUnitOutcome, credential domain.LeaseCredential, plan *domain.ExecutionPlan, seed domain.WorkflowInputArtifactPayload, state *graphExecutionState) (domain.WorkflowSnapshot, error) {
 	unitID := domain.DurableWorkUnitID(outcome.unit.ID)
 	if unitID == "" {
 		return domain.WorkflowSnapshot{}, fmt.Errorf("durable work outcome is missing a work unit id")
 	}
-	return s.commitWorkflowTransition(ctx, workflowID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
+	return s.workflows.update(ctx, workflowID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
 		status, result := durableOutcome(current, unitID, outcome)
 		at := workflowActionTransitionTime(current)
 		artifacts := append([]domain.RunArtifact(nil), outcome.artifacts...)
@@ -320,11 +289,11 @@ func (s *Service) finishDurableWorkUnit(ctx context.Context, workflowID domain.W
 	})
 }
 
-func (s *Service) durableDynamicDiff(ctx context.Context, snapshot domain.WorkflowSnapshot, outcome workUnitOutcome, plan *domain.ExecutionPlan, seed durableRunSeed, state *graphExecutionState) ([]domain.DurableWorkUnit, []domain.RunArtifact, error) {
-	if outcome.err != nil || outcome.skipped {
+func (s *Service) durableDynamicDiff(ctx context.Context, snapshot domain.WorkflowSnapshot, outcome workUnitOutcome, plan *domain.ExecutionPlan, seed domain.WorkflowInputArtifactPayload, state *graphExecutionState) ([]domain.DurableWorkUnit, []domain.RunArtifact, error) {
+	if outcome.err != nil || outcome.skipped || (outcome.needsAttention != "" && outcome.unit.Kind != "finalize") {
 		return nil, nil, nil
 	}
-	run, err := durableProjectedRun(snapshot, seed)
+	run, err := projectRunState(snapshot, seed)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -438,29 +407,6 @@ func durableWorkUnitDiff(workflowID domain.WorkflowID, items []domain.WorkUnit) 
 	return units, nil
 }
 
-func durableProjectedRun(snapshot domain.WorkflowSnapshot, seed durableRunSeed) (*domain.RunState, error) {
-	run, err := projectRunState(snapshot)
-	if err != nil {
-		return nil, err
-	}
-	run.Messages = cloneMessages(seed.messages)
-	run.Profile = seed.profile
-	run.EnabledCapabilities = append([]string(nil), seed.capabilities...)
-	durableProjectReviewFindings(snapshot, run)
-	for _, artifact := range snapshot.Artifacts {
-		if artifact.Kind == "execution" || artifact.Kind == "recovery" {
-			run.Messages = evidenceMessages(run.Messages, strings.Join([]string{
-				"Agent result:",
-				"agent_id: " + fallbackString(artifact.AgentID, "unknown"),
-				"phase: " + string(artifact.Phase),
-				"content:",
-				artifact.Text,
-			}, "\n"))
-		}
-	}
-	return run, nil
-}
-
 func durableHydrateExecutionState(snapshot domain.WorkflowSnapshot, state *graphExecutionState) {
 	if state == nil {
 		return
@@ -521,47 +467,6 @@ func durableGraphExecutionState(snapshot domain.WorkflowSnapshot) graphExecution
 	return state
 }
 
-func durableProjectReviewFindings(snapshot domain.WorkflowSnapshot, run *domain.RunState) {
-	if run == nil {
-		return
-	}
-	known := make(map[string]struct{}, len(run.Verification))
-	for _, result := range run.Verification {
-		if result.ArtifactID != "" {
-			known[result.ArtifactID] = struct{}{}
-		}
-	}
-	artifacts := make(map[string]domain.RunArtifact, len(snapshot.Artifacts))
-	for _, artifact := range snapshot.Artifacts {
-		artifacts[artifact.ID] = artifact
-	}
-	for _, unit := range snapshot.WorkUnits {
-		if unit.Outcome == nil {
-			continue
-		}
-		for _, ref := range unit.Outcome.ArtifactRefs {
-			artifact, ok := artifacts[ref.ID]
-			if !ok || artifact.Kind != "review_findings" {
-				continue
-			}
-			if _, exists := known[artifact.ID]; exists {
-				continue
-			}
-			var payload domain.ReviewFindingsArtifactPayload
-			if json.Unmarshal(artifact.Payload, &payload) != nil {
-				continue
-			}
-			payload.Result.Attempt = entryAttempt(unit.Attempt)
-			payload.Result.ArtifactID = artifact.ID
-			if payload.Result.CreatedAt.IsZero() {
-				payload.Result.CreatedAt = artifact.CreatedAt
-			}
-			run.Verification = append(run.Verification, payload.Result)
-			known[artifact.ID] = struct{}{}
-		}
-	}
-}
-
 func durableWorkUnitProjection(unit domain.DurableWorkUnit) domain.WorkUnit {
 	return domain.WorkUnit{
 		ID: string(unit.ID), Kind: unit.Kind, Role: unit.Role, Phase: unit.Phase, Attempt: entryAttempt(unit.Attempt), Task: unit.Task,
@@ -599,7 +504,7 @@ func (s *Service) settleDurableWorkflow(ctx context.Context, snapshot domain.Wor
 	if durableWorkflowTerminal(snapshot) {
 		return nil
 	}
-	_, err := s.commitWorkflowTransition(ctx, snapshot.Workflow.ID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
+	_, err := s.workflows.update(ctx, snapshot.Workflow.ID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
 		return domain.SettleWorkflow(current, domain.SettleWorkflowInput{
 			ExpectedRevision: current.Workflow.Revision,
 			FinalOutcomeRefs: durableFinalOutcomeRefs(current),
@@ -636,7 +541,7 @@ func durableFinalResult(snapshot domain.WorkflowSnapshot) domain.AgentResult {
 			}
 			for _, artifact := range snapshot.Artifacts {
 				if artifact.ID == ref.ID {
-					return domain.AgentResult{Status: "completed", Message: domain.Message{Role: domain.RoleAssistant, AgentID: artifact.AgentID, Content: artifact.Text}}
+					return domain.AgentResult{Status: string(projectedRunStatus(snapshot.Workflow.Status)), Message: domain.Message{Role: domain.RoleAssistant, AgentID: artifact.AgentID, Content: artifact.Text}}
 				}
 			}
 		}

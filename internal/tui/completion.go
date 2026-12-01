@@ -217,7 +217,7 @@ func (m model) activeProfileCompletion(input string) *completionContext {
 	if strings.ContainsAny(arg, " \t") {
 		return nil
 	}
-	values := append([]string{"clear"}, m.routingProfiles...)
+	values := append([]string{"clear"}, m.session.RoutingProfiles...)
 	values = uniqueSortedStrings(values)
 	candidates := make([]completionCandidate, 0, len(values))
 	for _, value := range values {
@@ -530,7 +530,7 @@ func resolvePathCandidatesFromSnapshot(rawDirPart, fragment string, entries []pa
 }
 
 func (m model) currentPathCompletionQuery() *pathCompletionQuery {
-	if m.workingDir == "" {
+	if m.session.WorkingDir == "" {
 		return nil
 	}
 	start, end, token, ok := m.currentTokenBounds()
@@ -552,8 +552,8 @@ func (m model) currentPathCompletionQuery() *pathCompletionQuery {
 		searchDir = strings.TrimSuffix(rawDirPart, "/")
 	}
 
-	absSearchDir := filepath.Clean(filepath.Join(m.workingDir, filepath.FromSlash(searchDir)))
-	if !isWithinRoot(m.workingDir, absSearchDir) {
+	absSearchDir := filepath.Clean(filepath.Join(m.session.WorkingDir, filepath.FromSlash(searchDir)))
+	if !isWithinRoot(m.session.WorkingDir, absSearchDir) {
 		return nil
 	}
 

@@ -37,18 +37,9 @@ type clockTickMsg struct {
 }
 
 type model struct {
-	runner           domain.Orchestrator
-	tools            domain.ToolExecutor
-	taskCatalog      domain.TaskCatalog
-	mcpBindings      domain.MCPConnectionManager
-	agentCatalog     domain.AgentCatalog
-	runStore         domain.RunStateStore
-	memoryStore      domain.RepoMemoryStore
-	workingDir       string
-	defaultModel     string
+	session          Session
 	modelOverride    string
 	selectedProfile  string
-	routingProfiles  []string
 	streaming        bool
 	selectedTheme    string
 	streamingContent string
@@ -114,15 +105,8 @@ const (
 	paneHorizontalFrame  = 4
 )
 
-func newModel(runner domain.Orchestrator, workingDir string, defaultModel string, tools domain.ToolExecutor, taskCatalog domain.TaskCatalog, mcpBindings domain.MCPConnectionManager, agentCatalog domain.AgentCatalog) model {
-	return newModelWithStores(runner, workingDir, defaultModel, tools, taskCatalog, mcpBindings, agentCatalog, nil, nil)
-}
-
-func newModelWithStores(runner domain.Orchestrator, workingDir string, defaultModel string, tools domain.ToolExecutor, taskCatalog domain.TaskCatalog, mcpBindings domain.MCPConnectionManager, agentCatalog domain.AgentCatalog, runStore domain.RunStateStore, memoryStore domain.RepoMemoryStore) model {
-	return newModelWithStoresAndProfiles(runner, workingDir, defaultModel, tools, taskCatalog, mcpBindings, agentCatalog, runStore, memoryStore, nil)
-}
-
-func newModelWithStoresAndProfiles(runner domain.Orchestrator, workingDir string, defaultModel string, tools domain.ToolExecutor, taskCatalog domain.TaskCatalog, mcpBindings domain.MCPConnectionManager, agentCatalog domain.AgentCatalog, runStore domain.RunStateStore, memoryStore domain.RepoMemoryStore, routingProfiles []string) model {
+func newModel(session Session) model {
+	session.RoutingProfiles = uniqueSortedStrings(session.RoutingProfiles)
 	ta := textarea.New()
 	ta.Placeholder = "質問を入力... (Ctrl+J で改行, Enter で送信, /exit または Ctrl+C で終了)"
 	ta.CharLimit = 50000
@@ -142,16 +126,7 @@ func newModelWithStoresAndProfiles(runner domain.Orchestrator, workingDir string
 	ta.SetHeight(1)
 
 	m := model{
-		runner:           runner,
-		tools:            tools,
-		taskCatalog:      taskCatalog,
-		mcpBindings:      mcpBindings,
-		agentCatalog:     agentCatalog,
-		runStore:         runStore,
-		memoryStore:      memoryStore,
-		workingDir:       workingDir,
-		defaultModel:     defaultModel,
-		routingProfiles:  uniqueSortedStrings(routingProfiles),
+		session:          session,
 		selectedTheme:    defaultThemeName,
 		streamingBlock:   -1,
 		selectedRefs:     map[string]string{},
@@ -166,7 +141,7 @@ func newModelWithStoresAndProfiles(runner domain.Orchestrator, workingDir string
 		sessionApprovals: map[string]bool{},
 		activePanel:      sidePanelRunGraph,
 		memory: memoryPanelState{
-			loading: memoryStore != nil,
+			loading: session.Memory != nil,
 		},
 		status: statusState{
 			nodes:    map[string]*agentStatusNode{},
@@ -194,7 +169,7 @@ func newModelWithStoresAndProfiles(runner domain.Orchestrator, workingDir string
 		clockRunning: true,
 		logRender:    logRenderState{dirty: true},
 	}
-	if stream, ok := runner.(domain.ExecutionEventStream); ok {
+	if stream, ok := session.Runner.(domain.ExecutionEventStream); ok {
 		m.statusEvents, m.cancelStatus = stream.SubscribeEvents()
 	}
 	m.styles = stylesForTheme(m.selectedTheme)
@@ -202,7 +177,7 @@ func newModelWithStoresAndProfiles(runner domain.Orchestrator, workingDir string
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(textarea.Blink, listenStatusEvents(m.statusEvents), clockTick(), initialMemoryLoadCmd(m.memoryStore))
+	return tea.Batch(textarea.Blink, listenStatusEvents(m.statusEvents), clockTick(), initialMemoryLoadCmd(m.session.Memory))
 }
 
 func (m *model) invalidateAllPanels() {
@@ -227,18 +202,18 @@ func (m *model) invalidatePanelSummary() {
 }
 
 func (m *model) loadMemoryCmd() tea.Cmd {
-	if m.memoryStore == nil || m.memory.loading {
+	if m.session.Memory == nil || m.memory.loading {
 		return nil
 	}
 	m.memory.loading = true
 	m.invalidatePanel(sidePanelMemory)
 	return func() tea.Msg {
-		memory, err := m.memoryStore.LoadMemory(context.Background())
+		memory, err := m.session.Memory.LoadMemory(context.Background())
 		return memoryLoadedMsg{memory: memory, err: err}
 	}
 }
 
-func initialMemoryLoadCmd(store domain.RepoMemoryStore) tea.Cmd {
+func initialMemoryLoadCmd(store memoryReader) tea.Cmd {
 	if store == nil {
 		return nil
 	}

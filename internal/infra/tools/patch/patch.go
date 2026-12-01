@@ -80,7 +80,7 @@ func (t *Tool) Definition() domain.ToolDefinition {
 func (t *Tool) Execute(ctx context.Context, call domain.ToolCall) domain.ToolResult {
 	ops, err := parseOperations(call)
 	if err != nil {
-		return failure(call, err.Error())
+		return failure(call, err.Error()).BeforeExecution()
 	}
 
 	prepared := make([]preparedOperation, 0, len(ops))
@@ -88,18 +88,18 @@ func (t *Tool) Execute(ctx context.Context, call domain.ToolCall) domain.ToolRes
 	for _, op := range ops {
 		resolved, err := t.paths.ResolveWritableFile(op.Path)
 		if err != nil {
-			return failure(call, err.Error())
+			return failure(call, err.Error()).BeforeExecution()
 		}
 		content, ok := nextByPath[resolved]
 		if !ok {
 			data, err := os.ReadFile(resolved)
 			if err != nil {
-				return failure(call, err.Error())
+				return failure(call, err.Error()).BeforeExecution()
 			}
 			content = string(data)
 		}
 		if !strings.Contains(content, op.OldText) {
-			return failure(call, fmt.Sprintf("old_text が見つかりません: %s", resolved))
+			return failure(call, fmt.Sprintf("old_text が見つかりません: %s", resolved)).BeforeExecution()
 		}
 		next := strings.Replace(content, op.OldText, op.NewText, 1)
 		nextByPath[resolved] = next
@@ -113,7 +113,7 @@ func (t *Tool) Execute(ctx context.Context, call domain.ToolCall) domain.ToolRes
 	}
 
 	if err := authorize(ctx, t.engine, t.approver, call, prepared); err != nil {
-		return failure(call, err.Error())
+		return failure(call, err.Error()).BeforeExecution()
 	}
 
 	applied := make([]string, 0, len(prepared))

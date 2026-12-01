@@ -38,7 +38,7 @@ func newSetupCommand(configPath *string) *cobra.Command {
 	command.Flags().StringVar(&options.ConfigPath, "config-out", setupusecase.DefaultConfigPath, "生成する config TOML のパス")
 	command.Flags().StringVar(&options.TasksPath, "tasks-out", setupusecase.DefaultTasksPath, "生成する task catalog TOML のパス")
 	command.Flags().StringVar(&options.LocalURL, "local-url", setupusecase.DefaultLocalURL, "LM Studio OpenAI-compatible endpoint")
-	command.Flags().StringVar(&options.LocalPreset, "local-preset", setupusecase.DefaultLocalPreset, "local model preset: auto, qwen36, gemma4, generic")
+	command.Flags().StringVar(&options.LocalPreset, "local-preset", setupusecase.DefaultLocalPreset, "local model preset: auto, qwen36, qwen36-m4, qwen35-m4, gemma4, generic")
 	command.Flags().StringVar(&options.LocalModel, "local-model", "", "local server で使う model identifier。未指定時は preset の既定 model")
 	command.Flags().StringVar(&options.OpenAIModel, "openai-model", setupusecase.DefaultOpenAIModel, "fallback 用 OpenAI model")
 	command.Flags().BoolVar(&options.Force, "force", false, "既存ファイルを上書きする")

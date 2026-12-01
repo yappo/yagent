@@ -315,3 +315,36 @@ func TestRemoveToolRejectsRootDeletion(t *testing.T) {
 		t.Fatalf("expected root deletion to fail")
 	}
 }
+
+func TestReadPagesRespectUTF8AndExposeObservedPath(t *testing.T) {
+	dir := t.TempDir()
+	prefix := strings.Repeat("a", defaultReadBytes-1)
+	if err := os.WriteFile(filepath.Join(dir, "readme"), []byte(prefix+"東京都"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tools := NewReadTool(policy.NewPathPolicy(dir, []string{dir}), policy.NewEngine(), &stubApprover{decision: domain.PermissionAllowOnce})
+	call := domain.ToolCall{Name: "fs_read", Arguments: map[string]any{"path": "readme"}}
+	page := tools.Execute(context.Background(), call)
+	if !page.Success || len(page.ObservedPaths) != 1 || page.ObservedPaths[0] != "readme" || !strings.HasPrefix(page.Output, prefix+"東\n") || !strings.Contains(page.Output, "next offset=4098") {
+		t.Fatalf("page boundary: %v %q", page.ObservedPaths, page.Output[len(prefix):])
+	}
+	call.Arguments["offset"] = 4098
+	next := tools.Execute(context.Background(), call)
+	if !next.Success || next.Output != "京都" {
+		t.Fatalf("second page: %+v", next)
+	}
+}
+
+func TestWriteWithoutOverwriteIsRejectedBeforeChangingFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "target")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tool := NewWriteTool(policy.NewPathPolicy(dir, []string{dir}), nil, nil)
+	result := tool.Execute(context.Background(), domain.ToolCall{Name: "fs_write", Arguments: map[string]any{"path": "target", "content": "modified"}})
+	data, err := os.ReadFile(path)
+	if result.Success || !result.RejectedBeforeExecution || err != nil || string(data) != "original" {
+		t.Fatalf("data=%s err=%v result=%+v", data, err, result)
+	}
+}

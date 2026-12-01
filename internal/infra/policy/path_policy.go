@@ -271,6 +271,20 @@ func (p *PathPolicy) matchesPathRule(path string, decision PathDecision) bool {
 	return false
 }
 
+// RepositoryPaths returns workspace-relative names for paths the provider actually observed.
+func (p *PathPolicy) RepositoryPaths(paths ...string) []string {
+	var result []string
+	seen := make(map[string]bool)
+	for _, path := range paths {
+		rel, err := filepath.Rel(p.baseDir, path)
+		if err == nil && filepath.IsLocal(rel) && !seen[rel] {
+			result = append(result, filepath.ToSlash(rel))
+			seen[rel] = true
+		}
+	}
+	return result
+}
+
 func (p *PathPolicy) relativeDepth(path string) int {
 	minDepth := 1 << 30
 	for _, root := range p.allowedRoots {

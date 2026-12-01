@@ -16,7 +16,7 @@ type durableWorkBatch struct {
 }
 
 func (s *Service) claimAndStartDurableBatch(ctx context.Context, workflowID domain.WorkflowID, at time.Time) (durableWorkBatch, error) {
-	if s.config.WorkflowStore == nil {
+	if s.workflows.store == nil {
 		return durableWorkBatch{}, fmt.Errorf("durable workflow store is required")
 	}
 	if at.IsZero() {
@@ -33,7 +33,11 @@ func (s *Service) claimAndStartDurableBatch(ctx context.Context, workflowID doma
 	if hasActiveDurableWorkUnits(snapshot.WorkUnits) {
 		return durableWorkBatch{}, fmt.Errorf("workflow %q is owned by another worker with an active lease", workflowID)
 	}
-	unitIDs := selectReadyDurableBatch(snapshot, s.config.MaxParallelAgents)
+	limit := s.config.MaxParallelAgents
+	if snapshot.Workflow.SingleWorker {
+		limit = 1
+	}
+	unitIDs := selectReadyDurableBatch(snapshot, limit)
 	if len(unitIDs) == 0 {
 		return durableWorkBatch{Snapshot: snapshot}, nil
 	}
@@ -45,7 +49,7 @@ func (s *Service) claimAndStartDurableBatch(ctx context.Context, workflowID doma
 		if !ok {
 			return durableWorkBatch{}, fmt.Errorf("ready work unit %q disappeared", unitID)
 		}
-		credential := domain.LeaseCredential{Token: domain.LeaseToken(s.nextRunID("lease")), FencingToken: unit.LastFencingToken + 1}
+		credential := domain.LeaseCredential{Token: domain.LeaseToken(newRuntimeID("lease")), FencingToken: unit.LastFencingToken + 1}
 		credentials[unitID] = credential
 		claims = append(claims, domain.WorkUnitClaim{
 			UnitID: unitID,
@@ -56,13 +60,13 @@ func (s *Service) claimAndStartDurableBatch(ctx context.Context, workflowID doma
 		})
 	}
 
-	_, err = s.commitWorkflowTransition(ctx, workflowID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
+	_, err = s.workflows.update(ctx, workflowID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
 		return domain.ClaimReadyBatch(current, domain.WorkflowBatchClaims{ExpectedRevision: current.Workflow.Revision, Claims: claims}, at)
 	}, durableClaimsApplied(claims))
 	if err != nil {
 		return durableWorkBatch{}, err
 	}
-	started, err := s.commitWorkflowTransition(ctx, workflowID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
+	started, err := s.workflows.update(ctx, workflowID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
 		items := make([]domain.WorkUnitCredential, 0, len(unitIDs))
 		for _, unitID := range unitIDs {
 			items = append(items, domain.WorkUnitCredential{UnitID: unitID, Credential: credentials[unitID]})
@@ -86,7 +90,7 @@ func (s *Service) reconcileExpiredDurableWorkUnits(ctx context.Context, snapshot
 		return snapshot, nil
 	}
 	workflowID := snapshot.Workflow.ID
-	return s.commitWorkflowTransition(ctx, workflowID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
+	return s.workflows.update(ctx, workflowID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
 		transitionAt := at
 		if transitionAt.Before(current.Workflow.UpdatedAt) {
 			transitionAt = current.Workflow.UpdatedAt
@@ -102,7 +106,7 @@ func (s *Service) renewDurableWorkBatch(ctx context.Context, workflowID domain.W
 		return nil
 	}
 	expiresAt := at.Add(s.config.WorkflowLeaseDuration)
-	_, err := s.commitWorkflowTransition(ctx, workflowID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
+	_, err := s.workflows.update(ctx, workflowID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
 		renewals := make([]domain.WorkUnitLeaseRenewal, 0, len(credentials))
 		for unitID, credential := range credentials {
 			unit, ok := durableSnapshotUnit(current, unitID)
@@ -121,7 +125,7 @@ func (s *Service) renewDurableWorkBatch(ctx context.Context, workflowID domain.W
 }
 
 func (s *Service) propagateBlockedWorkUnits(ctx context.Context, workflowID domain.WorkflowID, at time.Time) (domain.WorkflowSnapshot, error) {
-	snapshot, err := s.config.WorkflowStore.LoadWorkflowSnapshot(ctx, workflowID)
+	snapshot, err := s.workflows.store.LoadWorkflowSnapshot(ctx, workflowID)
 	if err != nil {
 		return domain.WorkflowSnapshot{}, err
 	}
@@ -129,7 +133,7 @@ func (s *Service) propagateBlockedWorkUnits(ctx context.Context, workflowID doma
 	if len(blocks) == 0 {
 		return snapshot, nil
 	}
-	return s.commitWorkflowTransition(ctx, workflowID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
+	return s.workflows.update(ctx, workflowID, func(current domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
 		currentBlocks := blockingWorkUnitCommands(current)
 		if len(currentBlocks) == 0 {
 			return current, nil

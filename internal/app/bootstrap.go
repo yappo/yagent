@@ -2,7 +2,6 @@ package app
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -31,19 +30,17 @@ import (
 )
 
 type Container struct {
-	Config          config.Config
-	Orchestrator    *orchestrator.Service
+	Orchestrator    domain.Orchestrator
 	Tools           domain.ToolExecutor
 	TaskCatalog     domain.TaskCatalog
 	MCPBindings     domain.MCPConnectionManager
 	AgentCatalog    domain.AgentCatalog
-	RunStore        domain.RunStateStore
-	WorkflowStore   domain.DurableWorkflowStore
+	Conversations   domain.ConversationStore
 	MemoryStore     domain.RepoMemoryStore
 	WorkingDir      string
 	DefaultModel    string
 	RoutingProfiles []string
-	Closer          io.Closer
+	logger          *logging.Logger
 }
 
 type BuildOptions struct {
@@ -60,7 +57,7 @@ func Build(configPath string, approver domain.Approver, options BuildOptions) (*
 	return BuildFromConfig(cfg, approver, options)
 }
 
-func BuildFromConfig(cfg config.Config, approver domain.Approver, options BuildOptions) (*Container, error) {
+func BuildFromConfig(cfg config.Config, approver domain.Approver, options BuildOptions) (_ *Container, err error) {
 	server, err := cfg.ResolveServer()
 	if err != nil {
 		return nil, err
@@ -77,21 +74,22 @@ func BuildFromConfig(cfg config.Config, approver domain.Approver, options BuildO
 		if err != nil {
 			return nil, fmt.Errorf("ログファイルのオープンに失敗しました: %w", err)
 		}
+		defer func() {
+			if err != nil {
+				_ = logger.Close()
+			}
+		}()
 		approver = logging.LoggingApprover{Base: approver, Logger: logger}
 	}
 
 	allowPaths := append([]string{pwd}, cfg.File.AllowPaths...)
 	pathPolicy := policy.NewPathPolicyWithRules(pwd, allowPaths, pathRulesFromConfig(cfg.File))
 	policyEngine := policy.NewEngine(policyRulesFromConfig(cfg.Permission.Rules)...)
-	stateDir := cfg.Memory.StateDir
-	if !filepath.IsAbs(stateDir) {
-		stateDir = filepath.Join(pwd, stateDir)
-	}
-	runStore, err := state.NewFileStore(stateDir)
+	runStore, err := OpenStateStore(cfg.Memory, pwd)
 	if err != nil {
 		return nil, err
 	}
-	if runStore != nil && approver != nil {
+	if approver != nil {
 		approver = audit.PermissionAuditApprover{Base: approver, Store: runStore}
 	}
 	memoryStore := domain.RepoMemoryStore(nil)
@@ -153,45 +151,65 @@ func BuildFromConfig(cfg config.Config, approver domain.Approver, options BuildO
 	if err != nil {
 		return nil, err
 	}
-	if runStore != nil {
-		client.SetAuditStore(runStore)
-	}
+	client.SetAuditStore(runStore)
 
 	return &Container{
-		Config: cfg,
-		Orchestrator: orchestrator.New(client, tools, agents, orchestrator.Config{
+		Orchestrator: orchestrator.New(orchestrator.Dependencies{
+			Model:             client,
+			Tools:             tools,
+			Agents:            agents,
+			TraceSink:         logger,
+			Approver:          approver,
+			ContextEngine:     contextEngine,
+			RunStore:          runStore,
+			MemoryStore:       memoryStore,
+			RuntimeStore:      runStore,
+			ConversationStore: runStore,
+			WorkflowStore:     runStore,
+		}, orchestrator.Config{
 			MaxParallelAgents:       cfg.Execution.MaxParallelAgents,
 			MaxHandoffDepth:         cfg.Execution.MaxHandoffDepth,
+			SingleWorker:            cfg.Harness.SingleWorker,
 			MaxVerificationAttempts: cfg.Harness.MaxVerificationAttempts,
 			DefaultTimeout:          cfg.Execution.DefaultTimeout.Duration,
 			DefaultModel:            server.Model,
 			DisablePhaseHarness:     !cfg.Features.PhaseHarness,
-			ForcePlanner:            cfg.Harness.ForcePlanner,
-			ForceResearcher:         cfg.Harness.ForceResearcher,
 			ContinuationPolicy:      cfg.Harness.ContinuationPolicy,
-			TraceSink:               logger,
-			Approver:                approver,
-			ContextEngine:           contextEngine,
-			RunStore:                runStore,
-			MemoryStore:             memoryStore,
-			RuntimeStore:            runStore,
-			ConversationStore:       runStore,
-			WorkflowStore:           runStore,
 			WorkerID:                fmt.Sprintf("worker-%d-%d", os.Getpid(), time.Now().UnixNano()),
-			WorkflowLeaseDuration:   workflowLeaseDuration(cfg.Execution.DefaultTimeout.Duration),
+			WorkflowLeaseDuration:   workflowLeaseDuration(cfg),
 		}),
 		Tools:           tools,
 		TaskCatalog:     taskCatalog,
 		MCPBindings:     mcpBindings,
 		AgentCatalog:    agents,
-		RunStore:        runStore,
-		WorkflowStore:   runStore,
+		Conversations:   runStore,
 		MemoryStore:     memoryStore,
 		WorkingDir:      pwd,
 		DefaultModel:    server.Model,
 		RoutingProfiles: routingProfileNames(cfg.Routing.Profiles),
-		Closer:          logger,
+		logger:          logger,
 	}, nil
+}
+
+func (c *Container) Close() error {
+	return c.logger.Close()
+}
+
+// OpenStateStore opens the configured directory without starting the model or tools.
+// An empty workingDir uses the caller's current directory.
+func OpenStateStore(memory config.MemoryConfig, workingDir string) (*state.FileStore, error) {
+	dir := memory.StateDir
+	if !filepath.IsAbs(dir) {
+		if workingDir == "" {
+			pwd, err := os.Getwd()
+			if err != nil {
+				return nil, err
+			}
+			workingDir = pwd
+		}
+		dir = filepath.Join(workingDir, dir)
+	}
+	return state.NewFileStore(dir)
 }
 
 func resolveWorkingDir(override string) (string, error) {
@@ -220,12 +238,14 @@ func resolveWorkingDir(override string) (string, error) {
 	return abs, nil
 }
 
-func workflowLeaseDuration(defaultTimeout time.Duration) time.Duration {
-	duration := 2 * defaultTimeout
-	if duration < 5*time.Minute {
-		return 5 * time.Minute
+func workflowLeaseDuration(cfg config.Config) time.Duration {
+	const minimum = 5 * time.Minute
+	// A live worker renews its lease during inference. A longer model
+	// timeout on a laptop should not also delay recovery after a crash.
+	if cfg.Harness.SingleWorker {
+		return minimum
 	}
-	return duration
+	return max(minimum, 2*cfg.Execution.DefaultTimeout.Duration)
 }
 
 func routingProfileNames(profiles map[string]config.RoutingProfileConfig) []string {

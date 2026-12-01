@@ -841,3 +841,31 @@ func workflowHeadGeneration(t *testing.T, store *FileStore) string {
 	}
 	return string(head[:len(head)-1])
 }
+
+func TestWorkflowPlanningPolicySurvivesReopen(t *testing.T) {
+	root := t.TempDir()
+	writer, err := NewFileStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, managerOnly := range []bool{false, true} {
+		id := "workflow-planner"
+		if managerOnly {
+			id = "workflow-manager"
+		}
+		intent := workflowSnapshot(t, id, 1, 0, 0)
+		intent.Workflow.ManagerOnly = managerOnly
+		if err := writer.CommitWorkflowSnapshot(ctx, 0, intent); err != nil {
+			t.Fatal(err)
+		}
+		reader, err := NewFileStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := reader.LoadWorkflowSnapshot(ctx, intent.Workflow.ID)
+		if err != nil || got.Workflow.ManagerOnly != managerOnly {
+			t.Fatalf("workflow %s manager_only = %v, want %v, error = %v", id, got.Workflow.ManagerOnly, managerOnly, err)
+		}
+	}
+}

@@ -70,6 +70,8 @@ type Workflow struct {
 	ID                WorkflowID            `json:"id"`
 	Conversation      ConversationReference `json:"conversation"`
 	RootGoal          string                `json:"root_goal"`
+	ManagerOnly       bool                  `json:"manager_only,omitempty"`
+	SingleWorker      bool                  `json:"single_worker,omitempty"`
 	InputArtifactRefs []ArtifactReference   `json:"input_artifact_refs,omitempty"`
 	GraphArtifactRefs []ArtifactReference   `json:"graph_artifact_refs,omitempty"`
 	Revision          int64                 `json:"revision"`
@@ -85,6 +87,8 @@ type WorkflowInput struct {
 	ID                WorkflowID
 	Conversation      ConversationReference
 	RootGoal          string
+	ManagerOnly       bool
+	SingleWorker      bool
 	CreatedAt         time.Time
 	InputArtifactRefs []ArtifactReference
 	GraphArtifactRefs []ArtifactReference
@@ -209,6 +213,8 @@ func NewWorkflow(input WorkflowInput) (Workflow, error) {
 		ID:                input.ID,
 		Conversation:      input.Conversation,
 		RootGoal:          strings.TrimSpace(input.RootGoal),
+		ManagerOnly:       input.ManagerOnly,
+		SingleWorker:      input.SingleWorker,
 		InputArtifactRefs: cloneArtifactReferences(input.InputArtifactRefs),
 		GraphArtifactRefs: cloneArtifactReferences(input.GraphArtifactRefs),
 		Revision:          1,

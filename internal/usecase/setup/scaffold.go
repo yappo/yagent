@@ -65,7 +65,7 @@ func Run(options Options) (Result, error) {
 		files = append(files, targetFile{
 			kind:    "config",
 			path:    resolvePath(options.WorkDir, options.ConfigPath),
-			content: renderConfig(options, profile.Generation),
+			content: renderConfig(options, profile),
 		})
 	}
 	if options.WriteTasks {
@@ -167,16 +167,18 @@ func writeTarget(file targetFile, options Options) (string, error) {
 	return "created", nil
 }
 
-func renderConfig(options Options, generation config.GenerationConfig) string {
+func renderConfig(options Options, profile localmodel.Profile) string {
 	data := struct {
+		SingleWorker    bool
 		LocalURL        string
 		LocalModel      string
 		LocalGeneration string
 		OpenAIModel     string
 	}{
+		SingleWorker:    profile.SingleWorker,
 		LocalURL:        quoteTOMLString(options.LocalURL),
 		LocalModel:      quoteTOMLString(options.LocalModel),
-		LocalGeneration: renderGenerationConfig(generation),
+		LocalGeneration: renderGenerationConfig(profile.Generation),
 		OpenAIModel:     quoteTOMLString(options.OpenAIModel),
 	}
 	return executeTemplate(configTemplate, data)
@@ -201,6 +203,9 @@ func renderGenerationConfig(generation config.GenerationConfig) string {
 	appendFloat("min_p", generation.MinP)
 	appendFloat("presence_penalty", generation.PresencePenalty)
 	appendFloat("repetition_penalty", generation.RepetitionPenalty)
+	if generation.ReasoningEffort != "" {
+		lines = append(lines, "reasoning_effort = "+quoteTOMLString(generation.ReasoningEffort))
+	}
 	return strings.Join(lines, "\n")
 }
 
@@ -332,7 +337,7 @@ timeout = "20m"
 [server.servers.generation]
 {{.LocalGeneration}}
 
-[[server.servers]]
+{{if not .SingleWorker}}[[server.servers]]
 name = "openai"
 url = "https://api.openai.com"
 token = ""
@@ -346,7 +351,7 @@ reasoning_effort = "high"
 text_verbosity = "low"
 parallel_tool_calls = true
 store = false
-
+{{end}}
 [file]
 # The current working directory is always added at runtime.
 allow_paths = []
@@ -373,9 +378,9 @@ agent = "researcher"
 decision = "deny"
 
 [execution]
-max_parallel_agents = 2
+max_parallel_agents = {{if .SingleWorker}}1{{else}}2{{end}}
 max_handoff_depth = 2
-default_timeout = "120s"
+default_timeout = "{{if .SingleWorker}}20m{{else}}120s{{end}}"
 
 [features]
 phase_harness = true
@@ -390,14 +395,16 @@ model = {{.LocalModel}}
 [routing.profiles.strong]
 server = "local"
 model = {{.LocalModel}}
-fallback_server = "openai"
+{{if not .SingleWorker}}fallback_server = "openai"
 fallback_model = {{.OpenAIModel}}
 
 [routing.profiles.strong.generation]
 reasoning_effort = "high"
 
+{{end}}
 [harness]
-max_verification_attempts = 2
+{{if .SingleWorker}}single_worker = true
+{{end}}max_verification_attempts = 2
 force_planner = true
 force_researcher = false
 continuation_policy = "prompt"

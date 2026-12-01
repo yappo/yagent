@@ -11,21 +11,17 @@ func runTUI(configPath string, logPath string) error {
 	if err != nil {
 		return err
 	}
-	if container.Closer != nil {
-		defer container.Closer.Close()
-	}
-
-	return tui.Run(
-		container.Orchestrator,
-		bridge,
-		container.WorkingDir,
-		container.DefaultModel,
-		container.Tools,
-		container.TaskCatalog,
-		container.MCPBindings,
-		container.AgentCatalog,
-		container.RunStore,
-		container.MemoryStore,
-		container.RoutingProfiles,
-	)
+	defer container.Close()
+	return tui.Run(tui.Session{
+		Runner:          container.Orchestrator,
+		WorkingDir:      container.WorkingDir,
+		DefaultModel:    container.DefaultModel,
+		RoutingProfiles: container.RoutingProfiles,
+		Tools:           container.Tools,
+		Tasks:           container.TaskCatalog,
+		MCPBindings:     container.MCPBindings,
+		Agents:          container.AgentCatalog,
+		Conversations:   container.Conversations,
+		Memory:          container.MemoryStore,
+	}, bridge)
 }

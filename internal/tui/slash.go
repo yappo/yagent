@@ -183,7 +183,7 @@ func (m *model) setRoutingProfile(args []string) []string {
 		m.invalidateModelHeader()
 		return []string{"routing profile を解除しました", m.profileStatusLine()}
 	default:
-		if len(m.routingProfiles) > 0 && !containsString(m.routingProfiles, value) {
+		if len(m.session.RoutingProfiles) > 0 && !containsString(m.session.RoutingProfiles, value) {
 			lines := []string{"unknown routing profile: " + value}
 			lines = append(lines, m.profileStatusLines()...)
 			return lines
@@ -218,8 +218,8 @@ func (m model) modelDisplayLabel() string {
 
 func (m model) profileStatusLines() []string {
 	lines := []string{m.profileStatusLine()}
-	if len(m.routingProfiles) > 0 {
-		lines = append(lines, "available: "+strings.Join(m.routingProfiles, ", "))
+	if len(m.session.RoutingProfiles) > 0 {
+		lines = append(lines, "available: "+strings.Join(m.session.RoutingProfiles, ", "))
 	}
 	return lines
 }
@@ -290,11 +290,11 @@ func findSlashCommand(name string) (slashCommand, bool) {
 }
 
 func (m model) listTools() []string {
-	if m.tools == nil {
+	if m.session.Tools == nil {
 		return nil
 	}
 
-	definitions := m.tools.Definitions(domain.AgentSpec{})
+	definitions := m.session.Tools.Definitions(domain.AgentSpec{})
 	items := make([]string, 0, len(definitions))
 	for _, definition := range definitions {
 		if strings.HasPrefix(definition.Name, "mcp__") {
@@ -311,11 +311,11 @@ func (m model) listTools() []string {
 }
 
 func (m model) listTasks() []string {
-	if m.taskCatalog == nil {
+	if m.session.Tasks == nil {
 		return nil
 	}
 
-	tasks := m.taskCatalog.List(context.Background())
+	tasks := m.session.Tasks.List(context.Background())
 	items := make([]string, 0, len(tasks))
 	for _, task := range tasks {
 		description := strings.TrimSpace(task.Description)
@@ -329,11 +329,11 @@ func (m model) listTasks() []string {
 }
 
 func (m model) listMCPTools() []string {
-	if m.mcpBindings == nil {
+	if m.session.MCPBindings == nil {
 		return nil
 	}
 
-	bound := m.mcpBindings.BoundTools()
+	bound := m.session.MCPBindings.BoundTools()
 	items := make([]string, 0, len(bound))
 	for _, tool := range bound {
 		description := strings.TrimSpace(tool.Description)
@@ -347,11 +347,11 @@ func (m model) listMCPTools() []string {
 }
 
 func (m model) listAgents() []string {
-	if m.agentCatalog == nil {
+	if m.session.Agents == nil {
 		return nil
 	}
 
-	agents := m.agentCatalog.List()
+	agents := m.session.Agents.List()
 	items := make([]string, 0, len(agents))
 	for _, agent := range agents {
 		description := strings.TrimSpace(agent.Description)
@@ -442,7 +442,7 @@ func (m model) listVerification() []string {
 }
 
 func (m model) listMemory() []string {
-	if m.memoryStore == nil {
+	if m.session.Memory == nil {
 		return []string{"(memory store unavailable)"}
 	}
 	if m.memory.loading {
@@ -507,8 +507,8 @@ func (m model) listApprovals() []string {
 }
 
 func (m *model) selectConversation(args []string) []string {
-	store, ok := m.runStore.(domain.ConversationStore)
-	if !ok {
+	store := m.session.Conversations
+	if store == nil {
 		return []string{"continue unavailable: conversation store is not configured"}
 	}
 	conversationID := strings.TrimSpace(strings.Join(args, " "))
@@ -558,7 +558,7 @@ func (m model) recoverWorkflow(args []string) (tea.Model, tea.Cmd) {
 	m.loadingFrame = 0
 	m.mainPanelsCache.dirty = true
 	send := func() tea.Msg {
-		result, err := m.runner.RecoverWorkflow(context.Background(), domain.WorkflowRecoveryRequest{WorkflowID: domain.WorkflowID(workflowID)})
+		result, err := m.session.Runner.RecoverWorkflow(context.Background(), domain.WorkflowRecoveryRequest{WorkflowID: domain.WorkflowID(workflowID)})
 		return chatMessage{content: result.Message.Content, run: result.Run, err: err, displayOnly: true}
 	}
 	return m, batchCmds(send, loadingTick(), m.resetComposerAndSync())

@@ -88,22 +88,34 @@ func (t *listTool) Definition() domain.ToolDefinition {
 	}
 }
 
+func taskParameters(catalog domain.TaskCatalog, kind domain.TaskSpecKind) (map[string]any, bool) {
+	var ids []string
+	if catalog != nil {
+		for _, task := range catalog.List(context.Background()) {
+			if task.Kind == kind {
+				ids = append(ids, task.ID)
+			}
+		}
+	}
+	id := map[string]any{"type": "string", "description": "Registered task ID."}
+	if len(ids) > 0 {
+		id["enum"] = ids
+	}
+	return map[string]any{"type": "object", "properties": map[string]any{"task_id": id}, "required": []string{"task_id"}}, len(ids) > 0
+}
+
 func (t *runTool) Definition() domain.ToolDefinition {
+	params, available := taskParameters(t.catalog, domain.TaskSpecKindCommand)
 	return domain.ToolDefinition{
+		Unavailable:      !available || !t.processExecution,
 		Name:             "task_run",
 		Description:      "task_list に存在する task_id だけを実行します。自由コマンドは実行できません。",
 		CapabilityGroup:  "task_exec",
 		Risk:             "high",
 		RequiresApproval: true,
 		MutatesWorkspace: true,
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"task_id": map[string]any{"type": "string", "description": "task_list で確認した task id"},
-			},
-			"required": []string{"task_id"},
-		},
-		Metadata: map[string]any{"category": "task"},
+		Parameters:       params,
+		Metadata:         map[string]any{"category": "task"},
 		Semantics: domain.ToolSemantics{
 			Class:           domain.ToolClassMutate,
 			ReusePolicy:     domain.ToolReuseNever,
@@ -119,20 +131,16 @@ func (t *runTool) Definition() domain.ToolDefinition {
 }
 
 func (t *bindTool) Definition() domain.ToolDefinition {
+	params, available := taskParameters(t.catalog, domain.TaskSpecKindMCPServer)
 	return domain.ToolDefinition{
+		Unavailable:      !available || !t.processExecution,
 		Name:             "task_bind",
 		Description:      "task_list に存在する MCP server task を bind して、その server の tool を利用可能にします。",
 		CapabilityGroup:  "mcp",
 		Risk:             "high",
 		RequiresApproval: true,
-		Parameters: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"task_id": map[string]any{"type": "string", "description": "task_list で確認した mcpserver id"},
-			},
-			"required": []string{"task_id"},
-		},
-		Metadata: map[string]any{"category": "task"},
+		Parameters:       params,
+		Metadata:         map[string]any{"category": "task"},
 		Semantics: domain.ToolSemantics{
 			Class:           domain.ToolClassExecute,
 			ReusePolicy:     domain.ToolReuseNever,
@@ -239,6 +247,7 @@ func (t *listTool) Execute(ctx context.Context, call domain.ToolCall) domain.Too
 		info.Bound = len(info.ExposedTools) > 0
 		switch item.Kind {
 		case domain.TaskSpecKindCommand:
+			info.UsageHint = "Run this command with task_run using its task_id."
 			if item.Command != nil {
 				info.Command = item.Command.Command
 				info.Args = append([]string(nil), item.Command.Args...)
@@ -273,22 +282,22 @@ func (t *listTool) Execute(ctx context.Context, call domain.ToolCall) domain.Too
 func (t *runTool) Execute(ctx context.Context, call domain.ToolCall) domain.ToolResult {
 	taskID, ok := call.Arguments["task_id"].(string)
 	if !ok || taskID == "" {
-		return failure(call, "missing_task_id", "task_id パラメータが必要です", nil)
+		return rejectedTask(call, "missing_task_id", "task_id パラメータが必要です", "", nil)
 	}
 	if !t.processExecution {
-		return taskFailure(call, "process_execution_disabled", "この実行環境では OS-level process sandbox が未構成のため task_run は無効です", taskID, nil)
+		return rejectedTask(call, "process_execution_disabled", "この実行環境では OS-level process sandbox が未構成のため task_run は無効です", taskID, nil)
 	}
 	taskDef, ok := t.catalog.Get(ctx, taskID)
 	if !ok {
-		return taskFailure(call, "unknown_task", fmt.Sprintf("登録されていない task_id です: %s", taskID), taskID, nil)
+		return rejectedTask(call, "unknown_task", fmt.Sprintf("登録されていない task_id です: %s", taskID), taskID, nil)
 	}
 	if taskDef.Kind != domain.TaskSpecKindCommand || taskDef.Command == nil {
-		return taskFailure(call, "invalid_task_kind", fmt.Sprintf("task_run では command task だけ実行できます: %s", taskID), taskID, map[string]any{
+		return rejectedTask(call, "invalid_task_kind", fmt.Sprintf("task_run では command task だけ実行できます: %s", taskID), taskID, map[string]any{
 			"kind": string(taskDef.Kind),
 		})
 	}
 	if err := authorize(ctx, t.engine, t.approver, call, taskDef); err != nil {
-		return taskFailure(call, "authorization_failed", err.Error(), taskID, nil)
+		return rejectedTask(call, "authorization_failed", err.Error(), taskID, nil)
 	}
 
 	timeout := time.Duration(taskDef.Command.Timeout) * time.Second
@@ -305,7 +314,7 @@ func (t *runTool) Execute(ctx context.Context, call domain.ToolCall) domain.Tool
 	if t.isolation != nil {
 		spec, wrapErr := t.isolation.Wrap(processisolation.Request{Mode: processisolation.ModeCommand, Command: command, Args: args, Cwd: cwd, ReadPaths: append([]string(nil), taskDef.Command.ReadPaths...), WritePaths: append([]string(nil), taskDef.Command.WritePaths...), AllowNetwork: taskDef.Command.AllowNetwork})
 		if wrapErr != nil {
-			return taskFailure(call, "process_isolation_failed", wrapErr.Error(), taskID, nil)
+			return rejectedTask(call, "process_isolation_failed", wrapErr.Error(), taskID, nil)
 		}
 		command, args, cwd, env = spec.Command, spec.Args, spec.Cwd, spec.Env
 	}
@@ -349,22 +358,22 @@ func environmentEntries(values map[string]string) []string {
 func (t *bindTool) Execute(ctx context.Context, call domain.ToolCall) domain.ToolResult {
 	taskID, ok := call.Arguments["task_id"].(string)
 	if !ok || taskID == "" {
-		return failure(call, "missing_task_id", "task_id パラメータが必要です", nil)
+		return rejectedTask(call, "missing_task_id", "task_id パラメータが必要です", "", nil)
 	}
 	if !t.processExecution {
-		return taskFailure(call, "process_execution_disabled", "この実行環境では OS-level process sandbox が未構成のため task_bind は無効です", taskID, nil)
+		return rejectedTask(call, "process_execution_disabled", "この実行環境では OS-level process sandbox が未構成のため task_bind は無効です", taskID, nil)
 	}
 	taskDef, ok := t.catalog.Get(ctx, taskID)
 	if !ok {
-		return taskFailure(call, "unknown_task", fmt.Sprintf("登録されていない task_id です: %s", taskID), taskID, nil)
+		return rejectedTask(call, "unknown_task", fmt.Sprintf("登録されていない task_id です: %s", taskID), taskID, nil)
 	}
 	if taskDef.Kind != domain.TaskSpecKindMCPServer {
-		return taskFailure(call, "invalid_task_kind", fmt.Sprintf("task_bind では MCP server task だけ bind できます: %s", taskID), taskID, map[string]any{
+		return rejectedTask(call, "invalid_task_kind", fmt.Sprintf("task_bind では MCP server task だけ bind できます: %s", taskID), taskID, map[string]any{
 			"kind": string(taskDef.Kind),
 		})
 	}
 	if err := authorize(ctx, t.engine, t.approver, call, taskDef); err != nil {
-		return taskFailure(call, "authorization_failed", err.Error(), taskID, nil)
+		return rejectedTask(call, "authorization_failed", err.Error(), taskID, nil)
 	}
 
 	bindCtx := ctx
@@ -527,6 +536,10 @@ type taskErrorBody struct {
 	Tool    string         `json:"tool"`
 	TaskID  string         `json:"task_id,omitempty"`
 	Details map[string]any `json:"details,omitempty"`
+}
+
+func rejectedTask(call domain.ToolCall, code, message, taskID string, details map[string]any) domain.ToolResult {
+	return taskFailure(call, code, message, taskID, details).BeforeExecution()
 }
 
 func taskFailure(call domain.ToolCall, code string, message string, taskID string, details map[string]any) domain.ToolResult {

@@ -32,7 +32,11 @@ func (s *Service) executeToolCall(ctx context.Context, invocation domain.AgentIn
 			eventType = "tool_failed"
 			status = "failed"
 		}
-		return toolMessage(item.call, result.Output), []domain.ExecutionEvent{
+		output := result.Output
+		if invocation.Agent.WorkflowManaged {
+			output = modelToolEvidence(item.call.Name, output, result.ObservedPaths)
+		}
+		return toolMessage(item.call, output), []domain.ExecutionEvent{
 			s.newEvent(invocation.RunID, invocation.ParentRunID, invocation.Agent.ID, eventType, invocation.Phase, invocation.Attempt, status, item.call.Name, "", metrics, countContextItems(invocation.Messages, invocation.Context)),
 		}, nil
 	}
@@ -98,7 +102,7 @@ func toolExecutionMetrics(spec toolRuntimeSpec, record *domain.ToolExecutionReco
 }
 
 func (s *Service) lookupReusableExecution(ctx context.Context, invocation domain.AgentInvocation, spec toolRuntimeSpec) (*domain.ToolExecutionRecord, bool, error) {
-	if s.config.RuntimeStore == nil {
+	if s.runtime == nil {
 		return nil, false, nil
 	}
 	if spec.semantics.ReusePolicy != domain.ToolReuseOnSuccess {
@@ -106,18 +110,21 @@ func (s *Service) lookupReusableExecution(ctx context.Context, invocation domain
 	}
 	s.runtimeMu.Lock()
 	defer s.runtimeMu.Unlock()
-	record, err := s.config.RuntimeStore.FindReusableExecution(ctx, spec.semanticKey, spec.readSet)
+	record, err := s.runtime.FindReusableExecution(ctx, spec.semanticKey, spec.readSet)
 	if err != nil {
 		return nil, false, err
 	}
 	if record == nil || !record.Success {
 		return nil, false, nil
 	}
+	if invocation.Agent.WorkflowManaged && record.SessionID != invocation.RootRunID {
+		return nil, false, nil
+	}
 	return record, true, nil
 }
 
 func (s *Service) recordToolExecution(ctx context.Context, invocation domain.AgentInvocation, spec toolRuntimeSpec, result domain.ToolResult, outputArtifactID string) (*domain.ToolExecutionRecord, error) {
-	if s.config.RuntimeStore == nil {
+	if s.runtime == nil {
 		return nil, nil
 	}
 	s.runtimeMu.Lock()
@@ -127,7 +134,7 @@ func (s *Service) recordToolExecution(ctx context.Context, invocation domain.Age
 		outputArtifactID = nextExecutionID("artifact", spec.semanticKey)
 	}
 	artifact := newToolOutputArtifact(invocation, spec, result, outputArtifactID)
-	if err := s.config.RuntimeStore.SaveArtifact(ctx, artifact); err != nil {
+	if err := s.runtime.SaveArtifact(ctx, artifact); err != nil {
 		return nil, fmt.Errorf("tool output artifact: %w", err)
 	}
 	workspaceRevision, err := s.workspaceRevision(ctx)
@@ -148,6 +155,7 @@ func (s *Service) recordToolExecution(ctx context.Context, invocation domain.Age
 		PathStates:        spec.pathStates,
 		OutputArtifactID:  outputArtifactID,
 		Success:           result.Success,
+		ObservedPaths:     result.ObservedPaths,
 		Output:            result.Output,
 		Failure:           failureMessage(result),
 		Reusable:          spec.semantics.ReusePolicy == domain.ToolReuseOnSuccess && result.Success,
@@ -174,12 +182,12 @@ func (s *Service) recordToolExecution(ctx context.Context, invocation domain.Age
 			UpdatedAt:        time.Now(),
 		}
 		execution.ObservationID = observation.ID
-		if err := s.config.RuntimeStore.SaveObservation(ctx, observation); err != nil {
+		if err := s.runtime.SaveObservation(ctx, observation); err != nil {
 			return nil, fmt.Errorf("observation: %w", err)
 		}
 	}
 
-	if len(spec.writeSet) > 0 || spec.semantics.Class == domain.ToolClassMutate {
+	if !result.RejectedBeforeExecution && (len(spec.writeSet) > 0 || spec.semantics.Class == domain.ToolClassMutate) {
 		mutation, err := s.applyMutationSnapshot(ctx, invocation, execution.ID, spec)
 		if err != nil {
 			return nil, err
@@ -187,7 +195,7 @@ func (s *Service) recordToolExecution(ctx context.Context, invocation domain.Age
 		execution.MutationID = mutation.ID
 		execution.MutationFingerprint = mutation.MutationFingerprint
 		execution.WorkspaceRevision = mutation.AfterRevision
-		if err := s.config.RuntimeStore.SaveMutation(ctx, mutation); err != nil {
+		if err := s.runtime.SaveMutation(ctx, mutation); err != nil {
 			return nil, fmt.Errorf("mutation: %w", err)
 		}
 	} else {
@@ -195,7 +203,7 @@ func (s *Service) recordToolExecution(ctx context.Context, invocation domain.Age
 			return nil, err
 		}
 	}
-	if err := s.config.RuntimeStore.SaveExecution(ctx, execution); err != nil {
+	if err := s.runtime.SaveExecution(ctx, execution); err != nil {
 		return nil, fmt.Errorf("execution record: %w", err)
 	}
 	return &execution, nil
@@ -213,23 +221,26 @@ func newToolOutputArtifact(invocation domain.AgentInvocation, spec toolRuntimeSp
 		Text:          result.Output,
 		Content:       result.Output,
 		Payload: marshalArtifactPayload(domain.ToolOutputArtifactPayload{
-			ToolName:       spec.call.Name,
-			NormalizedArgs: spec.normalizedArgs,
-			SemanticKey:    spec.semanticKey,
-			Success:        result.Success,
-			Output:         result.Output,
-			ReadSet:        spec.readSet,
-			WriteSet:       spec.writeSet,
+			SideEffectClass:         spec.semantics.SideEffectClass,
+			RejectedBeforeExecution: result.RejectedBeforeExecution,
+			ToolName:                spec.call.Name,
+			NormalizedArgs:          spec.normalizedArgs,
+			SemanticKey:             spec.semanticKey,
+			Success:                 result.Success,
+			ObservedPaths:           result.ObservedPaths,
+			Output:                  result.Output,
+			ReadSet:                 spec.readSet,
+			WriteSet:                spec.writeSet,
 		}),
 		CreatedAt: time.Now(),
 	}
 }
 
 func (s *Service) workspaceRevision(ctx context.Context) (int64, error) {
-	if s.config.RuntimeStore == nil {
+	if s.runtime == nil {
 		return 0, nil
 	}
-	snapshot, err := s.config.RuntimeStore.LoadWorkspaceSnapshot(ctx)
+	snapshot, err := s.runtime.LoadWorkspaceSnapshot(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -240,10 +251,10 @@ func (s *Service) workspaceRevision(ctx context.Context) (int64, error) {
 }
 
 func (s *Service) recordReadSnapshot(ctx context.Context, states []domain.WorkspacePathState) error {
-	if s.config.RuntimeStore == nil || len(states) == 0 {
+	if s.runtime == nil || len(states) == 0 {
 		return nil
 	}
-	snapshot, err := s.config.RuntimeStore.LoadWorkspaceSnapshot(ctx)
+	snapshot, err := s.runtime.LoadWorkspaceSnapshot(ctx)
 	if err != nil {
 		return fmt.Errorf("read workspace snapshot: %w", err)
 	}
@@ -256,14 +267,14 @@ func (s *Service) recordReadSnapshot(ctx context.Context, states []domain.Worksp
 	for _, state := range states {
 		snapshot.Paths[state.Path] = state
 	}
-	if err := s.config.RuntimeStore.SaveWorkspaceSnapshot(ctx, snapshot); err != nil {
+	if err := s.runtime.SaveWorkspaceSnapshot(ctx, snapshot); err != nil {
 		return fmt.Errorf("save read workspace snapshot: %w", err)
 	}
 	return nil
 }
 
 func (s *Service) applyMutationSnapshot(ctx context.Context, invocation domain.AgentInvocation, executionID string, spec toolRuntimeSpec) (domain.MutationRecord, error) {
-	snapshot, err := s.config.RuntimeStore.LoadWorkspaceSnapshot(ctx)
+	snapshot, err := s.runtime.LoadWorkspaceSnapshot(ctx)
 	if err != nil {
 		return domain.MutationRecord{}, fmt.Errorf("read workspace snapshot: %w", err)
 	}
@@ -279,7 +290,7 @@ func (s *Service) applyMutationSnapshot(ctx context.Context, invocation domain.A
 		snapshot.Paths[state.Path] = state
 	}
 	snapshot.Revision++
-	if err := s.config.RuntimeStore.SaveWorkspaceSnapshot(ctx, snapshot); err != nil {
+	if err := s.runtime.SaveWorkspaceSnapshot(ctx, snapshot); err != nil {
 		return domain.MutationRecord{}, fmt.Errorf("save mutation workspace snapshot: %w", err)
 	}
 	return domain.MutationRecord{

@@ -167,11 +167,22 @@ yagent audit executions
 yagent audit executions --format json --run <run-id>
 ```
 
+このリポジトリの `.yagent/config.toml` は、MacBook Air M4・32 GB 用に Qwen3.6-35B-A3B を選んでいます。LM Studio のローカルサーバーを起動してから、以下を実行できます。エージェントは同時に一つだけ動き、すべての役割が同じローカルモデルを使います。
+
+```sh
+lms load qwen3.6-35b-a3b --context-length 32768 --parallel 1
+go run . doctor --runtime --probe-structured
+go run . exec --prompt 'README.md を読んで、このプロジェクトの目的を説明してください'
+```
+
+別の作業ディレクトリに同じ設定を作るには `yagent setup --local-preset qwen36-m4` を使います。軽量な Qwen3.5-4B 用には `--local-preset qwen35-m4` を使います。この設定は `reasoning_effort = "none"` を指定します。LM Studio に表示される識別子が違う場合は、setup に `--local-model` で指定します。既存の設定には `setup` が上書きを防ぐため、比較したい場合は `setup --no-tasks --config-out` で別名を指定し、実行時に `--config` で選べます。読み取りの承認は通常どおり端末に表示されます。[実行方式と実機試験](docs/qwen-m4-runtime.md)
+
+
 ## 設定ファイル
 
 `--config` を指定しない場合、カレントディレクトリに `.yagent/config.toml` があればそれを読みます。存在しなければ built-in default を使います。`yagent setup` はこの repo-local config と `.yagent/tasks.toml` を生成します。既存ファイルは既定では上書きせず、上書きする場合は `--force` を指定します。
 
-`yagent setup` の主な option は `--local-preset` `--local-url` `--local-model` `--openai-model` `--config-out` `--tasks-out` `--dry-run` `--force` です。`--local-preset` は `auto` / `qwen36` / `gemma4` / `generic` を受け付けます。`auto` は指定された model id から family を判定し、model 未指定時は従来通り Qwen 3.6 を選びます。task catalog は `go.mod` と `package.json` を見て、`go:test` / `go:build` / `npm:test` / `npm:build` / `npm:lint` / `npm:typecheck` のうち該当するものを生成します。
+`yagent setup` の主な option は `--local-preset` `--local-url` `--local-model` `--openai-model` `--config-out` `--tasks-out` `--dry-run` `--force` です。`--local-preset` は `auto` / `qwen36` / `qwen36-m4` / `qwen35-m4` / `gemma4` / `generic` を受け付けます。`auto` は指定された model id から family を判定し、model 未指定時は従来通り Qwen 3.6 を選びます。task catalog は `go.mod` と `package.json` を見て、`go:test` / `go:build` / `npm:test` / `npm:build` / `npm:lint` / `npm:typecheck` のうち該当するものを生成します。
 
 `yagent schema agent` と `yagent schema tasks` は、user-defined Agent DSL と `tasks.toml` の JSON Schema を stdout に出力します。`--out <path>` を付けると schema file として保存できます。エディタ補完や CI 側の schema validation では、この出力をそのまま使えます。
 
@@ -300,6 +311,7 @@ instruction = "Review for regressions first."
 - `features.repo_memory`: workspace memory / observation cache の読込と更新を使うか
 - `routing.profiles.*`: role / phase ごとの model routing 先
 - `routing.profiles.*.generation`: server default の生成設定に profile 固有の上書きを重ねます
+- `harness.single_worker` を有効にすると、Go が計画・実行・検証・回答の担当を順に起動します。M4 用プリセットでは有効です。未指定の設定ファイルでは従来の実行方式を使います。
 - `harness.max_verification_attempts`: verify -> recover の最大試行回数
 - `harness.force_planner`: 実装前に planner を強制するか
 - `harness.continuation_policy`: agent が `max_turns` に到達したときの既定動作。`prompt` / `allow` / `deny`
@@ -422,7 +434,9 @@ yagent audit runtime
 yagent audit runtime --server local --format json
 ```
 
-MacBook Air M4 / 32GB では、Qwen3.6-35B-A3B の量子化モデル、または Gemma 4 26B A4B / 12B を text-first / 16k-32k context 程度から試し、必要に応じて context を上げてください。Gemma 4 26B A4B を既定にしたのは、LM Studio 掲載 package が約 15.6GB で active parameter が約 3.8B のため、32GB unified memory で coding-agent workload を試す初期候補として妥当だという推定です。実際の利用可能 context と速度は quantization、KV cache、同時実行数に依存します。
+MacBook Air M4・32 GB では、Qwen3.6-35B-A3B IQ4_XS を 32,768 トークン・並列数 1 でロードし、このリポジトリの読み取りを実測しました。[実機での試験条件と結果](docs/qwen-m4-runtime.md)
+
+Gemma 4 26B A4B を既定にしたのは、LM Studio 掲載 package が約 15.6GB で active parameter が約 3.8B のため、32GB unified memory で coding-agent workload を試す初期候補として妥当だという推定です。実際の利用可能 context と速度は quantization、KV cache、同時実行数に依存します。
 
 Qwen3.6-35B-A3B IQ4_XS（約19.5GB）と Gemma 4 26B A4B Q4_K_XL（約16.5GB）は、この 32GB 機では同時 load を前提にしません。LM Studio の `/api/v1/models/unload` と `/api/v1/models/load`、または Developer UI で一方を unload してから他方を load する model-swap 運用にします。
 
@@ -920,18 +934,19 @@ internal/
 
 ### 実行モデル
 
-- `manager` がユーザー入力を受ける
-- `planner` が agent inventory を見て execution plan を作り、必要な agent を選ぶ
-- user-defined agent も built-in agent と同じ inventory として plan に組み込まれる
-- planner が無効な plan を返した場合は orchestrator が検証し、必要なら保守的な fallback に切り替える
-- それ以外は `planner` が agent inventory を見て JSON schema 付きの execution plan を返す
+CLI と TUI は、新しい会話の開始、会話の継続、workflow の復旧という三つの操作を共有します。
+
+- `exec` は新しい会話と workflow を作ります。`continue` は指定した会話の履歴を読み、新しい入力に別の workflow を割り当てます。別プロセスから起動しても、保存済みの会話と実行はそれぞれの ID で識別できます。
+- 新規の workflow は、モデルを呼ぶ前に入力と agent inventory を保存します。`features.phase_harness = false` の場合は、manager が直接処理する方針もここで保存します。
+- planner を使う場合は、組み込みとユーザー定義の agent を含む inventory から、作業の種類、主担当、準備を担当する agent を選びます。orchestrator が選択を検証して実行計画を作ります。planner が使えない場合や回答形式が不正な場合は、既定の計画で進めます。
+- `recover` は workflow ID で保存内容を読み込みます。計画が未確定なら計画の作成から、確定済みなら保存した計画の続きから実行し、完了済みなら保存した結果を返します。会話履歴と監査で参照する実行状態は、この workflow から再構成します。
+
 - `delegate_to_<agent>` で bounded task を subagent に委譲
 - `handoff_to_<agent>` で専門 agent に現在ターンを handoff
 - `run_ephemeral_agent` で一時的な subagent を即席生成
 - リポジトリ探索には `fs_list` を優先し、単純な一覧取得のためにスクリプト生成へ逃がさない
 - `fs_list` は既定で hidden file を省き、直下のみを最大 80 件まで返す bounded JSON です。`summary` には matched/omitted/hidden 件数が入り、`depth` / `include_hidden` / `limit_entries` で粒度を上げられます。scan 上限に達した場合は `scan_truncated=true` と `omitted_entries_exact=false` で不完全な件数であることを示します
 - `fs_list` の semantic key は既定値を正規化するため、同じ探索を省略形と明示形で繰り返しても runtime cache / duplicate suppression の対象になります
-- planner の返した plan は orchestrator が validate し、無効なら 1 回だけ repair を要求して、それでもだめなら deterministic fallback に落とす
 - 並列化は非破壊系 task のみ。書き込み系は常に直列化
 
 ### ツール

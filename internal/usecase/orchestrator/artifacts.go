@@ -6,13 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync/atomic"
+
 	"time"
 
 	"yagent/internal/domain"
 )
-
-var artifactIDCounter atomic.Uint64
 
 func newInventoryArtifact(run *domain.RunState, phase domain.RunPhase, agentID string, inventory []domain.AgentInventoryEntry) domain.RunArtifact {
 	return newTypedArtifact(run, phase, agentID, "Agent inventory", "agent_inventory", inventoryArtifactSummary(inventory), domain.AgentInventoryArtifactPayload{
@@ -149,7 +147,7 @@ func newFinalResponseArtifact(run *domain.RunState, phase domain.RunPhase, messa
 
 func newTypedArtifact(run *domain.RunState, phase domain.RunPhase, agentID string, name string, kind string, content string, payload any, refs []domain.ArtifactReference) domain.RunArtifact {
 	return domain.RunArtifact{
-		ID:            newArtifactID(),
+		ID:            newRuntimeID("artifact"),
 		Name:          name,
 		Kind:          kind,
 		SchemaVersion: kind + ".v1",
@@ -164,12 +162,10 @@ func newTypedArtifact(run *domain.RunState, phase domain.RunPhase, agentID strin
 	}
 }
 
-func newArtifactID() string {
-	var random [16]byte
-	if _, err := rand.Read(random[:]); err == nil {
-		return "artifact-" + hex.EncodeToString(random[:])
-	}
-	return fmt.Sprintf("artifact-%d-%d", time.Now().UnixNano(), artifactIDCounter.Add(1))
+func newRuntimeID(prefix string) string {
+	var id [16]byte
+	rand.Read(id[:])
+	return prefix + "-" + hex.EncodeToString(id[:])
 }
 
 func marshalArtifactPayload(payload any) json.RawMessage {
