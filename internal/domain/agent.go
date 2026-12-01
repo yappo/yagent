@@ -105,6 +105,7 @@ type ToolSemantics struct {
 }
 
 type ToolDefinition struct {
+	Unavailable      bool `json:"-"`
 	Name             string
 	Description      string
 	Parameters       map[string]any
@@ -121,13 +122,27 @@ type ToolDefinition struct {
 }
 
 type ToolResult struct {
-	CallID  string
-	Name    string
-	Success bool
-	Output  string
+	// Set by a local provider only when it rejected a request before starting the effect.
+	RejectedBeforeExecution bool     `json:",omitempty"`
+	ObservedPaths           []string `json:",omitempty"`
+	CallID                  string
+	Name                    string
+	Success                 bool
+	Output                  string
+}
+
+// BeforeExecution records that the provider returned this failure before it
+// attempted any external effect. Errors after dispatch must leave it unset.
+func (result ToolResult) BeforeExecution() ToolResult {
+	result.RejectedBeforeExecution = !result.Success
+	return result
 }
 
 type AgentSpec struct {
+	SingleWorkerInstruction string `json:"-"`
+	ObserveOnly             bool   `json:"-"`
+	// WorkflowManaged delegates role selection to the durable scheduler.
+	WorkflowManaged    bool `json:"-"`
 	ID                 string
 	Name               string
 	Description        string
@@ -199,20 +214,22 @@ type RunContext struct {
 type ContextPack = RunContext
 
 type AgentInvocation struct {
-	RunID          string
-	ParentRunID    string
-	WorkflowID     WorkflowID
-	WorkUnitID     DurableWorkUnitID
-	Lease          LeaseCredential
-	Agent          AgentSpec
-	Messages       []Message
-	Context        RunContext
-	Phase          RunPhase
-	Attempt        int
-	RootRunID      string
-	Model          string
-	Stream         bool
-	ResponseFormat *ResponseFormat
+	SourceChecks       map[string]string
+	RequireObservation bool
+	RunID              string
+	ParentRunID        string
+	WorkflowID         WorkflowID
+	WorkUnitID         DurableWorkUnitID
+	Lease              LeaseCredential
+	Agent              AgentSpec
+	Messages           []Message
+	Context            RunContext
+	Phase              RunPhase
+	Attempt            int
+	RootRunID          string
+	Model              string
+	Stream             bool
+	ResponseFormat     *ResponseFormat
 }
 
 type AgentResult struct {
@@ -249,11 +266,7 @@ type TurnRequest struct {
 
 type ConversationTurnRequest struct {
 	ConversationID ConversationID
-	Messages       []Message
-	Provenance     []ProvenanceEvidence
-	Model          string
-	Profile        string
-	Stream         bool
+	TurnRequest
 }
 
 type WorkflowRecoveryRequest struct {
@@ -301,6 +314,7 @@ type Orchestrator interface {
 }
 
 type ModelRequest struct {
+	RequireTool    bool
 	RunID          string
 	RootRunID      string
 	Attempt        int

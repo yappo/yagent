@@ -116,13 +116,16 @@ func (t *textTool) Execute(ctx context.Context, call domain.ToolCall) domain.Too
 		return failure(call, err.Error())
 	}
 	maxResults := intArg(call.Arguments, "max_results", 50)
+	if maxResults <= 0 {
+		return failure(call, "max_results は正の整数で指定してください")
+	}
 	type match struct {
 		Path   string `json:"path"`
 		Line   int    `json:"line"`
 		Column int    `json:"column"`
 		Text   string `json:"text"`
 	}
-	results := make([]match, 0, maxResults)
+	results := make([]match, 0, min(50, maxResults))
 	err = filepath.WalkDir(resolvedRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -133,7 +136,11 @@ func (t *textTool) Execute(ctx context.Context, call domain.ToolCall) domain.Too
 			}
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		resolved, err := t.paths.ResolveFile(path)
+		if err != nil {
+			return nil
+		}
+		data, err := os.ReadFile(resolved)
 		if err != nil || !utf8.Valid(data) || strings.ContainsRune(string(data), '\x00') {
 			return nil
 		}
@@ -153,7 +160,13 @@ func (t *textTool) Execute(ctx context.Context, call domain.ToolCall) domain.Too
 	if err != nil && !errors.Is(err, errLimitReached) {
 		return failure(call, err.Error())
 	}
-	return marshalSuccess(call, results)
+	reply := marshalSuccess(call, results)
+	observed := []string{resolvedRoot}
+	for _, item := range results {
+		observed = append(observed, item.Path)
+	}
+	reply.ObservedPaths = t.paths.RepositoryPaths(observed...)
+	return reply
 }
 
 func (t *filesTool) Execute(ctx context.Context, call domain.ToolCall) domain.ToolResult {
@@ -174,7 +187,10 @@ func (t *filesTool) Execute(ctx context.Context, call domain.ToolCall) domain.To
 		return failure(call, err.Error())
 	}
 	maxResults := intArg(call.Arguments, "max_results", 200)
-	results := make([]string, 0, maxResults)
+	if maxResults <= 0 {
+		return failure(call, "max_results は正の整数で指定してください")
+	}
+	results := make([]string, 0, min(200, maxResults))
 	err = filepath.WalkDir(resolvedRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -190,6 +206,9 @@ func (t *filesTool) Execute(ctx context.Context, call domain.ToolCall) domain.To
 			return err
 		}
 		if matched {
+			if _, err := t.paths.ResolveFile(path); err != nil {
+				return nil
+			}
 			results = append(results, path)
 		}
 		if len(results) >= maxResults {
@@ -200,7 +219,9 @@ func (t *filesTool) Execute(ctx context.Context, call domain.ToolCall) domain.To
 	if err != nil && !errors.Is(err, errLimitReached) {
 		return failure(call, err.Error())
 	}
-	return marshalSuccess(call, results)
+	reply := marshalSuccess(call, results)
+	reply.ObservedPaths = t.paths.RepositoryPaths(append([]string{resolvedRoot}, results...)...)
+	return reply
 }
 
 func authorize(ctx context.Context, engine domain.PolicyEngine, approver domain.Approver, call domain.ToolCall) error {

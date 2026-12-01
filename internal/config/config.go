@@ -119,6 +119,7 @@ type GenerationConfig struct {
 }
 
 type HarnessConfig struct {
+	SingleWorker            bool   `toml:"single_worker"`
 	MaxVerificationAttempts int    `toml:"max_verification_attempts"`
 	ForcePlanner            bool   `toml:"force_planner"`
 	ForceResearcher         bool   `toml:"force_researcher"`

@@ -180,11 +180,14 @@ type ScratchRecord struct {
 const ScratchKindModelInvocation = "model_invocation"
 
 type ToolOutputArtifactPayload struct {
-	ToolName       string   `json:"tool_name"`
-	NormalizedArgs string   `json:"normalized_args"`
-	SemanticKey    string   `json:"semantic_key"`
-	Success        bool     `json:"success"`
-	Output         string   `json:"output,omitempty"`
-	ReadSet        []string `json:"read_set,omitempty"`
-	WriteSet       []string `json:"write_set,omitempty"`
+	SideEffectClass         SideEffectClass `json:"side_effect_class,omitempty"`
+	RejectedBeforeExecution bool            `json:"rejected_before_execution,omitempty"`
+	ObservedPaths           []string        `json:"observed_paths,omitempty"`
+	ToolName                string          `json:"tool_name"`
+	NormalizedArgs          string          `json:"normalized_args"`
+	SemanticKey             string          `json:"semantic_key"`
+	Success                 bool            `json:"success"`
+	Output                  string          `json:"output,omitempty"`
+	ReadSet                 []string        `json:"read_set,omitempty"`
+	WriteSet                []string        `json:"write_set,omitempty"`
 }

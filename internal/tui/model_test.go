@@ -197,7 +197,7 @@ func (s *countingMemoryStore) RecordCommand(context.Context, domain.CommandMemor
 
 func newTestModel(t *testing.T) model {
 	t.Helper()
-	return newModel(stubOrchestrator{}, t.TempDir(), "", nil, nil, nil, nil)
+	return newModel(Session{Runner: stubOrchestrator{}, WorkingDir: t.TempDir()})
 }
 
 func flattenChatBlocks(blocks []chatBlock) string {
@@ -844,12 +844,16 @@ func TestRenderVerificationPanelUsesRunState(t *testing.T) {
 }
 
 func TestRenderMemoryPanelUsesMemoryStore(t *testing.T) {
-	m := newModelWithStores(stubOrchestrator{}, t.TempDir(), "", nil, nil, nil, nil, nil, stubMemoryStore{memory: &domain.RepoMemory{
-		StableFacts:          []domain.WorkspaceFact{{ID: "fact-1", Summary: "Keep README updated."}},
-		KnownFailures:        []string{"missing regression coverage"},
-		ReusableObservations: []domain.ObservationSummary{{ObservationID: "obs-1", ToolName: "task_run", Summary: "go test ./..."}},
-		RecentArtifacts:      []domain.ArtifactReference{{ID: "artifact-1", Name: "Final response", Kind: "final_response"}},
-	}})
+	m := newModel(Session{
+		Runner:     stubOrchestrator{},
+		WorkingDir: t.TempDir(),
+		Memory: stubMemoryStore{memory: &domain.RepoMemory{
+			StableFacts:          []domain.WorkspaceFact{{ID: "fact-1", Summary: "Keep README updated."}},
+			KnownFailures:        []string{"missing regression coverage"},
+			ReusableObservations: []domain.ObservationSummary{{ObservationID: "obs-1", ToolName: "task_run", Summary: "go test ./..."}},
+			RecentArtifacts:      []domain.ArtifactReference{{ID: "artifact-1", Name: "Final response", Kind: "final_response"}},
+		}},
+	})
 	m.memory.loading = false
 	m.memory.data = &domain.RepoMemory{
 		StableFacts:          []domain.WorkspaceFact{{ID: "fact-1", Summary: "Keep README updated."}},
@@ -938,7 +942,12 @@ func TestTabCompletesFirstCommandCandidate(t *testing.T) {
 }
 
 func TestProfileCompletionCandidates(t *testing.T) {
-	m := newModelWithStoresAndProfiles(stubOrchestrator{}, t.TempDir(), "qwen", nil, nil, nil, nil, nil, nil, []string{"strong", "fast"})
+	m := newModel(Session{
+		Runner:          stubOrchestrator{},
+		WorkingDir:      t.TempDir(),
+		DefaultModel:    "qwen",
+		RoutingProfiles: []string{"strong", "fast"},
+	})
 	m.textarea.SetValue("/profile f")
 
 	candidates := m.activeSlashCompletion().candidates
@@ -1293,7 +1302,7 @@ func TestPathCompletionDebouncesDirectoryReads(t *testing.T) {
 		return originalReadDir(path)
 	}
 
-	m := newModel(stubOrchestrator{}, dir, "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: dir})
 	modelValue, _ := m.Update(tea.KeyPressMsg{Text: "@"})
 	next := modelValue.(model)
 	modelValue, _ = next.Update(tea.KeyPressMsg{Text: "R"})
@@ -1342,7 +1351,7 @@ func TestTabBypassesPendingPathDebounce(t *testing.T) {
 		return originalReadDir(path)
 	}
 
-	m := newModel(stubOrchestrator{}, dir, "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: dir})
 	modelValue, _ := m.Update(tea.KeyPressMsg{Text: "@"})
 	next := modelValue.(model)
 	modelValue, _ = next.Update(tea.KeyPressMsg{Text: "R"})
@@ -1363,19 +1372,15 @@ func TestTabBypassesPendingPathDebounce(t *testing.T) {
 }
 
 func TestHandleSlashCommandListsTools(t *testing.T) {
-	m := newModel(
-		stubOrchestrator{},
-		t.TempDir(),
-		"",
-		stubToolExecutor{definitions: []domain.ToolDefinition{
+	m := newModel(Session{
+		Runner:     stubOrchestrator{},
+		WorkingDir: t.TempDir(),
+		Tools: stubToolExecutor{definitions: []domain.ToolDefinition{
 			{Name: "fs_read", Description: "ファイルを読み取る"},
 			{Name: "task_list", Description: "task を一覧する"},
 			{Name: "mcp__docs__search", Description: "MCP search"},
 		}},
-		nil,
-		nil,
-		nil,
-	)
+	})
 
 	modelValue, _ := handleSlashCommand(m, "/tools")
 	next := modelValue.(model)
@@ -1393,18 +1398,14 @@ func TestHandleSlashCommandListsTools(t *testing.T) {
 }
 
 func TestHandleSlashCommandListsTasks(t *testing.T) {
-	m := newModel(
-		stubOrchestrator{},
-		t.TempDir(),
-		"",
-		nil,
-		stubTaskCatalog{tasks: []domain.TaskDefinition{
+	m := newModel(Session{
+		Runner:     stubOrchestrator{},
+		WorkingDir: t.TempDir(),
+		Tasks: stubTaskCatalog{tasks: []domain.TaskDefinition{
 			{ID: "go:test", Description: "Go のテストを実行"},
 			{ID: "docs:mcp", Description: "Docs MCP server を bind"},
 		}},
-		nil,
-		nil,
-	)
+	})
 
 	modelValue, _ := handleSlashCommand(m, "/tasks")
 	next := modelValue.(model)
@@ -1419,17 +1420,13 @@ func TestHandleSlashCommandListsTasks(t *testing.T) {
 }
 
 func TestHandleSlashCommandListsBoundMCPTools(t *testing.T) {
-	m := newModel(
-		stubOrchestrator{},
-		t.TempDir(),
-		"",
-		nil,
-		nil,
-		stubMCPBindings{bound: []domain.BoundMCPTool{
+	m := newModel(Session{
+		Runner:     stubOrchestrator{},
+		WorkingDir: t.TempDir(),
+		MCPBindings: stubMCPBindings{bound: []domain.BoundMCPTool{
 			{QualifiedName: "mcp__docs__search", Description: "ドキュメント検索"},
 		}},
-		nil,
-	)
+	})
 
 	modelValue, _ := handleSlashCommand(m, "/mcp")
 	next := modelValue.(model)
@@ -1820,7 +1817,7 @@ func TestPathCandidatesForRelativeFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello"), 0o644); err != nil {
 		t.Fatalf("write README: %v", err)
 	}
-	m := newModel(stubOrchestrator{}, dir, "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: dir})
 	m.textarea.SetValue("@R")
 
 	ctx := m.activePathCompletion()
@@ -1834,7 +1831,7 @@ func TestPathCandidatesForCurrentDirectoryPrefix(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello"), 0o644); err != nil {
 		t.Fatalf("write README: %v", err)
 	}
-	m := newModel(stubOrchestrator{}, dir, "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: dir})
 	m.textarea.SetValue("@./")
 
 	ctx := m.activePathCompletion()
@@ -1851,7 +1848,7 @@ func TestPathCandidatesIncludeDirectoriesAndFiles(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "libexe"), 0o755); err != nil {
 		t.Fatalf("mkdir libexe: %v", err)
 	}
-	m := newModel(stubOrchestrator{}, dir, "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: dir})
 	m.textarea.SetValue("@l")
 
 	ctx := m.activePathCompletion()
@@ -1871,7 +1868,7 @@ func TestPathCandidatesForDirectoryContents(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "lib", "file.go"), []byte("package lib"), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
-	m := newModel(stubOrchestrator{}, dir, "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: dir})
 	m.textarea.SetValue("@lib/")
 
 	ctx := m.activePathCompletion()
@@ -1888,7 +1885,7 @@ func TestPathCandidatesIncludeHiddenEntries(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("A=B"), 0o644); err != nil {
 		t.Fatalf("write .env: %v", err)
 	}
-	m := newModel(stubOrchestrator{}, dir, "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: dir})
 	m.textarea.SetValue("@.")
 
 	ctx := m.activePathCompletion()
@@ -1906,7 +1903,7 @@ func TestPathCompletionTabCompletesSingleFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello"), 0o644); err != nil {
 		t.Fatalf("write README: %v", err)
 	}
-	m := newModel(stubOrchestrator{}, dir, "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: dir})
 	m.textarea.SetValue("@R")
 
 	modelValue, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
@@ -1921,7 +1918,7 @@ func TestPathCompletionTabCompletesDirectoryWithSlash(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "lib"), 0o755); err != nil {
 		t.Fatalf("mkdir lib: %v", err)
 	}
-	m := newModel(stubOrchestrator{}, dir, "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: dir})
 	m.textarea.SetValue("@l")
 
 	modelValue, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
@@ -1939,7 +1936,7 @@ func TestPathCompletionTabUsesLongestCommonPrefix(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "libexe"), 0o755); err != nil {
 		t.Fatalf("mkdir libexe: %v", err)
 	}
-	m := newModel(stubOrchestrator{}, dir, "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: dir})
 	m.textarea.SetValue("@l")
 
 	modelValue, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
@@ -1973,7 +1970,7 @@ func TestSubmitPromptStoresNormalizedMessageOnlyForSelectedReference(t *testing.
 		t.Fatalf("write main.go: %v", err)
 	}
 
-	m := newModel(stubOrchestrator{}, dir, "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: dir})
 	m.selectedRefs["@main.go"] = "main.go"
 	modelValue, _ := submitPrompt(m, "@main.go の概要を見せて")
 	next := modelValue.(model)
@@ -1993,7 +1990,7 @@ func TestSubmitPromptKeepsManualAtReferenceUnchanged(t *testing.T) {
 		t.Fatalf("write main.go: %v", err)
 	}
 
-	m := newModel(stubOrchestrator{}, dir, "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: dir})
 	modelValue, _ := submitPrompt(m, "@main.go の概要を見せて")
 	next := modelValue.(model)
 
@@ -2004,7 +2001,12 @@ func TestSubmitPromptKeepsManualAtReferenceUnchanged(t *testing.T) {
 
 func TestSubmitPromptUsesExplicitModelAndProfileSelection(t *testing.T) {
 	runner := &recordingOrchestrator{}
-	m := newModelWithStoresAndProfiles(runner, t.TempDir(), "Qwen/Qwen3.6-35B-A3B", nil, nil, nil, nil, nil, nil, []string{"strong", "fast"})
+	m := newModel(Session{
+		Runner:          runner,
+		WorkingDir:      t.TempDir(),
+		DefaultModel:    "Qwen/Qwen3.6-35B-A3B",
+		RoutingProfiles: []string{"strong", "fast"},
+	})
 
 	modelValue, _ := handleSlashCommand(m, "/profile strong")
 	m = modelValue.(model)
@@ -2040,7 +2042,7 @@ func TestSubmitPromptUsesExplicitModelAndProfileSelection(t *testing.T) {
 
 func TestSubmitPromptDoesNotSendDefaultModelOverride(t *testing.T) {
 	runner := &recordingOrchestrator{}
-	m := newModel(runner, t.TempDir(), "Qwen/Qwen3.6-35B-A3B", nil, nil, nil, nil)
+	m := newModel(Session{Runner: runner, WorkingDir: t.TempDir(), DefaultModel: "Qwen/Qwen3.6-35B-A3B"})
 
 	_, cmd := submitPrompt(m, "hello")
 	if cmd == nil {
@@ -2058,7 +2060,12 @@ func TestSubmitPromptDoesNotSendDefaultModelOverride(t *testing.T) {
 }
 
 func TestModelAndProfileSlashCommands(t *testing.T) {
-	m := newModelWithStoresAndProfiles(stubOrchestrator{}, t.TempDir(), "qwen", nil, nil, nil, nil, nil, nil, []string{"strong", "fast", "fast"})
+	m := newModel(Session{
+		Runner:          stubOrchestrator{},
+		WorkingDir:      t.TempDir(),
+		DefaultModel:    "qwen",
+		RoutingProfiles: []string{"strong", "fast", "fast"},
+	})
 
 	modelValue, _ := handleSlashCommand(m, "/profile")
 	next := modelValue.(model)
@@ -2159,7 +2166,7 @@ func TestThemeSwitchInvalidatesRenderedLogCache(t *testing.T) {
 }
 
 func TestStreamSlashCommandAndDeltaBlock(t *testing.T) {
-	m := newModel(stubOrchestrator{}, t.TempDir(), "qwen", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: t.TempDir(), DefaultModel: "qwen"})
 
 	modelValue, _ := handleSlashCommand(m, "/stream on")
 	next := modelValue.(model)
@@ -2216,7 +2223,13 @@ func TestContinueSlashCommandUsesSelectedConversationForANewWorkflow(t *testing.
 			Profile:        "fast",
 		}},
 	}
-	m := newModelWithStoresAndProfiles(runner, t.TempDir(), "qwen", nil, nil, nil, nil, store, nil, []string{"fast"})
+	m := newModel(Session{
+		Runner:          runner,
+		WorkingDir:      t.TempDir(),
+		DefaultModel:    "qwen",
+		Conversations:   store,
+		RoutingProfiles: []string{"fast"},
+	})
 	m.lastRun = store.runs["run-old"]
 	m.messages = append([]domain.Message(nil), m.lastRun.Messages...)
 
@@ -2256,7 +2269,7 @@ func TestContinueSlashCommandSelectsLatestSavedConversation(t *testing.T) {
 		{ConversationID: "conversation-latest"},
 		{ConversationID: "conversation-older"},
 	}}
-	m := newModelWithStores(stubOrchestrator{}, t.TempDir(), "", nil, nil, nil, nil, store, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: t.TempDir(), Conversations: store})
 
 	modelValue, _ := handleSlashCommand(m, "/continue latest")
 	next := modelValue.(model)
@@ -2270,7 +2283,7 @@ func TestRecoverSlashCommandDoesNotAddAUserMessage(t *testing.T) {
 		Message: domain.Message{Role: domain.RoleAssistant, Content: "workflow recovered"},
 		Run:     &domain.RunState{ID: "run-recovered", WorkflowID: "workflow-pending"},
 	}}
-	m := newModel(runner, t.TempDir(), "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: runner, WorkingDir: t.TempDir()})
 	m.messages = []domain.Message{{Role: domain.RoleUser, Content: "existing conversation message"}}
 
 	modelValue, cmd := handleSlashCommand(m, "/recover workflow-pending")
@@ -2309,18 +2322,14 @@ func firstBatchChatMessage(t *testing.T, cmd tea.Cmd) chatMessage {
 }
 
 func TestHandleSlashCommandListsAgents(t *testing.T) {
-	m := newModel(
-		stubOrchestrator{},
-		t.TempDir(),
-		"",
-		nil,
-		nil,
-		nil,
-		stubAgentCatalog{agents: []domain.AgentSpec{
+	m := newModel(Session{
+		Runner:     stubOrchestrator{},
+		WorkingDir: t.TempDir(),
+		Agents: stubAgentCatalog{agents: []domain.AgentSpec{
 			{ID: "manager", Description: "ユーザー窓口として委譲と最終応答を担当します。"},
 			{ID: "docs-writer", Description: "README や設計メモの更新を担当"},
 		}},
-	)
+	})
 
 	modelValue, _ := handleSlashCommand(m, "/agents")
 	next := modelValue.(model)
@@ -2338,7 +2347,7 @@ func TestRenderMemoryPanelDoesNotHitStoreAfterLoad(t *testing.T) {
 	store := &countingMemoryStore{memory: &domain.RepoMemory{
 		StableFacts: []domain.WorkspaceFact{{ID: "fact-1", Summary: "Keep README updated."}},
 	}}
-	m := newModelWithStores(stubOrchestrator{}, t.TempDir(), "", nil, nil, nil, nil, nil, store)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: t.TempDir(), Memory: store})
 	m.width = 120
 	m.height = 28
 	m.activePanel = sidePanelMemory
@@ -2362,7 +2371,7 @@ func TestRenderMemoryPanelDoesNotHitStoreAfterLoad(t *testing.T) {
 }
 
 func TestMemoryPanelShowsLoadingPlaceholderBeforeLoadCompletes(t *testing.T) {
-	m := newModelWithStores(stubOrchestrator{}, t.TempDir(), "", nil, nil, nil, nil, nil, stubMemoryStore{})
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: t.TempDir(), Memory: stubMemoryStore{}})
 	m.width = 120
 	m.height = 28
 	m.activePanel = sidePanelMemory
@@ -2656,7 +2665,7 @@ func TestRenderLogKeepsCodeFenceContentLiteral(t *testing.T) {
 }
 
 func BenchmarkRenderLogLargeHistory(b *testing.B) {
-	m := newModel(stubOrchestrator{}, b.TempDir(), "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: b.TempDir()})
 	m.viewport.SetWidth(80)
 	for i := 0; i < 1000; i++ {
 		m.appendOutputBlock(assistantOutputLabel, fmt.Sprintf("message %d %s", i, strings.Repeat("x", 80)))
@@ -2670,7 +2679,7 @@ func BenchmarkRenderLogLargeHistory(b *testing.B) {
 }
 
 func BenchmarkRenderStatusRunGraphManyNodes(b *testing.B) {
-	m := newModel(stubOrchestrator{}, b.TempDir(), "", nil, nil, nil, nil)
+	m := newModel(Session{Runner: stubOrchestrator{}, WorkingDir: b.TempDir()})
 	m.width = 140
 	m.height = 30
 	m.statusViewport.SetWidth(58)
@@ -2699,9 +2708,13 @@ func BenchmarkRenderStatusRunGraphManyNodes(b *testing.B) {
 }
 
 func BenchmarkRenderStatusMemoryPanel(b *testing.B) {
-	m := newModelWithStores(stubOrchestrator{}, b.TempDir(), "", nil, nil, nil, nil, nil, stubMemoryStore{memory: &domain.RepoMemory{
-		StableFacts: []domain.WorkspaceFact{{ID: "fact-1", Summary: "Keep README updated."}},
-	}})
+	m := newModel(Session{
+		Runner:     stubOrchestrator{},
+		WorkingDir: b.TempDir(),
+		Memory: stubMemoryStore{memory: &domain.RepoMemory{
+			StableFacts: []domain.WorkspaceFact{{ID: "fact-1", Summary: "Keep README updated."}},
+		}},
+	})
 	m.width = 140
 	m.height = 30
 	m.statusViewport.SetWidth(58)

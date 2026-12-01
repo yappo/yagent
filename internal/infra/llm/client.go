@@ -46,6 +46,7 @@ func NewClient(baseURL, token string, timeout time.Duration, api string) *Client
 }
 
 type chatRequestDTO struct {
+	ToolChoice        string                 `json:"tool_choice,omitempty"`
 	Messages          []messageDTO           `json:"messages"`
 	Model             string                 `json:"model,omitempty"`
 	Stream            bool                   `json:"stream,omitempty"`
@@ -155,6 +156,7 @@ type streamToolCallState struct {
 }
 
 type responsesRequestDTO struct {
+	ToolChoice        string                       `json:"tool_choice,omitempty"`
 	Model             string                       `json:"model,omitempty"`
 	Instructions      string                       `json:"instructions,omitempty"`
 	Input             []json.RawMessage            `json:"input,omitempty"`
@@ -571,6 +573,10 @@ func toChatRequestDTO(request domain.ModelRequest) chatRequestDTO {
 		ParallelToolCalls: request.Settings.ParallelToolCalls,
 		Store:             request.Settings.Store,
 	}
+	if request.RequireTool && len(request.Tools) > 0 {
+		dto.ToolChoice = "required"
+	}
+
 	if request.Stream {
 		dto.StreamOptions = &chatStreamOptionsDTO{IncludeUsage: true}
 	}
@@ -610,6 +616,10 @@ func toResponsesRequestDTO(request domain.ModelRequest) responsesRequestDTO {
 		ParallelToolCalls: request.Settings.ParallelToolCalls,
 		Store:             request.Settings.Store,
 	}
+	if request.RequireTool && len(request.Tools) > 0 {
+		dto.ToolChoice = "required"
+	}
+
 	if request.Settings.ReasoningEffort != "" {
 		dto.Reasoning = &responsesReasoningDTO{Effort: request.Settings.ReasoningEffort}
 	}

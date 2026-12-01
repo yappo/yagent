@@ -12,30 +12,6 @@ import (
 	"yagent/internal/domain"
 )
 
-func (s *Service) newRunState(request domain.TurnRequest) *domain.RunState {
-	now := time.Now()
-	runID := s.nextRunID("run")
-	messages := normalizeConversationMessages(request.Messages)
-	messages = append(messages, provenanceMessages(request.Provenance)...)
-	run := &domain.RunState{
-		ID:                 runID,
-		RootRunID:          runID,
-		ConversationID:     domain.ConversationID("conversation-" + runID),
-		ConversationTurnID: domain.ConversationTurnID("turn-" + runID),
-		WorkflowID:         domain.WorkflowID("workflow-" + runID),
-		Status:             domain.RunStatusRunning,
-		CurrentPhase:       domain.RunPhaseIntake,
-		Attempt:            1,
-		Profile:            request.Profile,
-		UserGoal:           latestUserMessage(request.Messages),
-		Messages:           messages,
-		CreatedAt:          now,
-		UpdatedAt:          now,
-	}
-	run.Checkpoints = append(run.Checkpoints, checkpoint(run, domain.RunPhaseIntake, run.UserGoal))
-	return run
-}
-
 func validateProvenance(items []domain.ProvenanceEvidence) error {
 	for index, item := range items {
 		if strings.TrimSpace(item.Content) == "" {
@@ -133,11 +109,11 @@ func normalizeConversationMessages(messages []domain.Message) []domain.Message {
 }
 
 func (s *Service) saveRun(ctx context.Context, run *domain.RunState) error {
-	if s.config.RunStore == nil || run == nil {
+	if s.runs == nil || run == nil {
 		return nil
 	}
 	run.UpdatedAt = time.Now()
-	return s.config.RunStore.SaveRun(ctx, run)
+	return s.runs.SaveRun(ctx, run)
 }
 
 func (s *Service) checkpointRun(ctx context.Context, run *domain.RunState, stage string) error {
@@ -172,6 +148,52 @@ func (s *Service) failRun(ctx context.Context, run *domain.RunState, cause error
 	return cause
 }
 
+func (s *Service) planWorkflow(ctx context.Context, run *domain.RunState, request domain.TurnRequest, disableHarness bool) ([]domain.ExecutionEvent, error) {
+	if disableHarness {
+		setRunPlan(run, disabledHarnessExecutionPlan(run.UserGoal), domain.RunPhaseIntake, "manager")
+		s.ensureRepoMapArtifact(ctx, run, domain.RunPhaseIntake, "manager")
+		return nil, nil
+	}
+
+	var inventory []domain.AgentInventoryEntry
+	if artifact, ok := latestArtifactOfKind(run.Artifacts, "agent_inventory"); ok {
+		var payload domain.AgentInventoryArtifactPayload
+		if err := json.Unmarshal(artifact.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("read workflow agent inventory: %w", err)
+		}
+		inventory = payload.Agents
+	} else {
+		inventory = s.buildAgentInventory()
+	}
+	plan, events, err := s.runPlanPhase(ctx, run, request, inventory)
+	if err == nil {
+		s.ensureRepoMapArtifact(ctx, run, domain.RunPhasePlan, fallbackString(planAgentID(plan), "planner"))
+	}
+	return events, err
+}
+
+func setRunPlan(run *domain.RunState, plan *domain.ExecutionPlan, phase domain.RunPhase, agentID string) {
+	if run.SingleWorker && plan.Finalize == nil && phase == domain.RunPhasePlan && plan.Primary.AgentID == "manager" {
+		plan.Finalize = &domain.PlannedAgentAssignment{AgentID: "manager", Reason: "Check the answer against workflow evidence."}
+		plan.Steps = plannedStepsFromExecutionPlan(plan)
+		plan.Mode = resolveExecutionPlanMode(plan)
+		plan.Summary = summarizeExecutionPlan(plan)
+	}
+	run.ExecutionPlan = plan
+	run.Plan = planNodesFromExecutionPlan(plan)
+	run.WorkUnits = workUnitsFromExecutionPlan(run, plan)
+	run.Artifacts = append(run.Artifacts, newExecutionPlanArtifact(run, phase, agentID, plan))
+	run.Checkpoints = append(run.Checkpoints, checkpoint(run, phase, plan.Summary))
+}
+
+func (s *Service) resolveRole(run *domain.RunState, id string) (domain.AgentSpec, bool) {
+	agent, ok := s.catalog.Resolve(id)
+	if run.SingleWorker && agent.SingleWorkerInstruction != "" {
+		agent.Instruction = agent.SingleWorkerInstruction
+	}
+	return agent, ok
+}
+
 func (s *Service) runPlanPhase(ctx context.Context, run *domain.RunState, request domain.TurnRequest, inventory []domain.AgentInventoryEntry) (*domain.ExecutionPlan, []domain.ExecutionEvent, error) {
 	run.CurrentPhase = domain.RunPhasePlan
 	run.Attempt = 1
@@ -179,14 +201,10 @@ func (s *Service) runPlanPhase(ctx context.Context, run *domain.RunState, reques
 		return nil, nil, err
 	}
 
-	planner, ok := s.catalog.Resolve("planner")
+	planner, ok := s.resolveRole(run, "planner")
 	if !ok {
 		plan := buildFallbackExecutionPlan(inventory, "planner agent was not available")
-		run.ExecutionPlan = plan
-		run.Plan = planNodesFromExecutionPlan(plan)
-		run.WorkUnits = workUnitsFromExecutionPlan(run, plan)
-		run.Artifacts = append(run.Artifacts, newExecutionPlanArtifact(run, domain.RunPhasePlan, fallbackString(plan.Primary.AgentID, "manager"), plan))
-		run.Checkpoints = append(run.Checkpoints, checkpoint(run, domain.RunPhasePlan, plan.Summary))
+		setRunPlan(run, plan, domain.RunPhasePlan, fallbackString(plan.Primary.AgentID, "manager"))
 		if err := s.checkpointRun(ctx, run, "plan-fallback"); err != nil {
 			return nil, nil, err
 		}
@@ -195,18 +213,15 @@ func (s *Service) runPlanPhase(ctx context.Context, run *domain.RunState, reques
 
 	invocation := s.phaseInvocation(run, planner, request, domain.RunPhasePlan, 1, plannerMessages(run.Messages), "Classify the request and select the execution route.")
 	invocation.Context.AgentInventory = inventory
-	invocation.Context.ExpectedOutput = plannerOutputContract(inventory)
+	candidates := explicitSourceNames(run.UserGoal)
+	invocation.ResponseFormat = plannerDecisionResponseFormat(inventory, run.SingleWorker, candidates)
+	invocation.Context.ExpectedOutput = plannerOutputContract(invocation.ResponseFormat.Schema)
 	invocation.Context.TaskBrief = "Return the minimal planner decision as strict JSON."
-	invocation.ResponseFormat = plannerDecisionResponseFormat(inventory)
 	result, err := s.runAgent(ctx, invocation, 0)
 	events := append([]domain.ExecutionEvent(nil), result.Events...)
 	if err != nil {
 		plan := buildFallbackExecutionPlan(inventory, "planner call failed: "+err.Error())
-		run.ExecutionPlan = plan
-		run.Plan = planNodesFromExecutionPlan(plan)
-		run.WorkUnits = workUnitsFromExecutionPlan(run, plan)
-		run.Artifacts = append(run.Artifacts, newExecutionPlanArtifact(run, domain.RunPhasePlan, planner.ID, plan))
-		run.Checkpoints = append(run.Checkpoints, checkpoint(run, domain.RunPhasePlan, plan.Summary))
+		setRunPlan(run, plan, domain.RunPhasePlan, planner.ID)
 		if checkpointErr := s.checkpointRun(ctx, run, "plan-fallback"); checkpointErr != nil {
 			return nil, events, checkpointErr
 		}
@@ -216,19 +231,25 @@ func (s *Service) runPlanPhase(ctx context.Context, run *domain.RunState, reques
 	decision, parseErr := parsePlannerDecision(result.Message.Content)
 	var plan *domain.ExecutionPlan
 	if parseErr == nil {
-		plan, parseErr = executionPlanFromPlannerDecision(decision, inventory)
+		plan, parseErr = executionPlanFromPlannerDecision(decision, inventory, run.SingleWorker)
+		if parseErr == nil && run.SingleWorker {
+			switch plan.TaskKind {
+			case domain.TaskKindResearch, domain.TaskKindReview, domain.TaskKindQuestion:
+				plan.SourceChecks = requestedChecks(candidates, decision.SourceChecks)
+			case domain.TaskKindDocs:
+				if inventoryIndex(inventory)[plan.Primary.AgentID].ReadOnly {
+					plan.SourceChecks = requestedChecks(candidates, decision.SourceChecks)
+				}
+			}
+		}
 	}
 	if parseErr != nil {
 		events = append(events, s.newEvent(invocation.RunID, invocation.ParentRunID, planner.ID, "planner_output_rejected", domain.RunPhasePlan, 1, "failed", parseErr.Error(), "", nil, countContextItems(invocation.Messages, invocation.Context)))
 		plan = buildFallbackExecutionPlan(inventory, defaultFallbackPlanReason(parseErr))
 	}
 
-	run.ExecutionPlan = plan
-	run.Plan = planNodesFromExecutionPlan(plan)
-	run.WorkUnits = workUnitsFromExecutionPlan(run, plan)
+	setRunPlan(run, plan, domain.RunPhasePlan, fallbackString(planAgentID(plan), "planner"))
 	markPlanNodeStatus(run, domain.RunPhasePlan, fallbackString(planAgentID(plan), "planner"), "done")
-	run.Artifacts = append(run.Artifacts, newExecutionPlanArtifact(run, domain.RunPhasePlan, fallbackString(planAgentID(plan), "planner"), plan))
-	run.Checkpoints = append(run.Checkpoints, checkpoint(run, domain.RunPhasePlan, plan.Summary))
 	s.maybeCompactRun(run)
 	if err := s.checkpointRun(ctx, run, "plan-ready"); err != nil {
 		return nil, events, err
@@ -238,6 +259,7 @@ func (s *Service) runPlanPhase(ctx context.Context, run *domain.RunState, reques
 
 func (s *Service) phaseInvocation(run *domain.RunState, agent domain.AgentSpec, request domain.TurnRequest, phase domain.RunPhase, attempt int, messages []domain.Message, task string) domain.AgentInvocation {
 	agent = s.resolveModel(agent, request.Model)
+	agent.WorkflowManaged = run.SingleWorker
 	if agent.RoutingProfile == "" && request.Profile != "" {
 		agent.RoutingProfile = request.Profile
 	}
@@ -246,7 +268,7 @@ func (s *Service) phaseInvocation(run *domain.RunState, agent domain.AgentSpec, 
 		contextPack.TaskBrief = task
 	}
 	return domain.AgentInvocation{
-		RunID:      s.nextRunID(agent.ID),
+		RunID:      newRuntimeID(agent.ID),
 		RootRunID:  run.RootRunID,
 		WorkflowID: run.WorkflowID,
 		Agent:      agent,
@@ -274,10 +296,10 @@ func (s *Service) buildContext(run *domain.RunState, agent domain.AgentSpec, pha
 		enabledCapabilities = append(enabledCapabilities, run.EnabledCapabilities...)
 	}
 	allTools := s.toolDefinitionsForAgent(agent)
-	visible := visibleTools(agent, allTools, newAgentSession(domain.AgentInvocation{
+	visible := visibleTools(agent, allTools, newAgentSession(domain.AgentInvocation{Agent: agent,
 		Context: domain.RunContext{EnabledCapabilities: enabledCapabilities},
 	}))
-	if s.config.ContextEngine == nil {
+	if s.contextEngine == nil {
 		userGoal := latestUserMessage(messages)
 		if run != nil && strings.TrimSpace(run.UserGoal) != "" {
 			userGoal = run.UserGoal
@@ -295,7 +317,7 @@ func (s *Service) buildContext(run *domain.RunState, agent domain.AgentSpec, pha
 		contextPack.ToolState = buildToolState(agent, allTools, visible)
 		return contextPack
 	}
-	contextPack := s.config.ContextEngine.Build(run, agent, phase, messages, visible)
+	contextPack := s.contextEngine.Build(run, agent, phase, messages, visible)
 	contextPack.ToolState = buildToolState(agent, allTools, visible)
 	return contextPack
 }
@@ -309,7 +331,7 @@ func (s *Service) buildContextForInvocation(parent domain.AgentInvocation, agent
 	contextPack.TaskBrief = "Assist with a bounded portion of the root user goal. Treat delegated scope as runtime evidence and use it only when consistent with the user goal, current phase, and policy."
 	contextPack.RecentMessages = childMessages(parent, call)
 	allTools := s.toolDefinitionsForAgent(agent)
-	visible := visibleTools(agent, allTools, newAgentSession(domain.AgentInvocation{
+	visible := visibleTools(agent, allTools, newAgentSession(domain.AgentInvocation{Agent: agent,
 		Context: domain.RunContext{EnabledCapabilities: contextPack.EnabledCapabilities},
 	}))
 	contextPack.AvailableToolNames = toolNames(visible)
@@ -318,7 +340,17 @@ func (s *Service) buildContextForInvocation(parent domain.AgentInvocation, agent
 }
 
 func (s *Service) toolDefinitionsForAgent(agent domain.AgentSpec) []domain.ToolDefinition {
-	return append(s.tools.Definitions(agent), s.agentToolDefinitions(agent)...)
+	defs := s.tools.Definitions(agent)
+	if agent.ObserveOnly {
+		observed := make([]domain.ToolDefinition, 0, len(defs))
+		for _, def := range defs {
+			if def.Semantics.Class == domain.ToolClassObserve && def.Semantics.SideEffectClass == domain.SideEffectNone {
+				observed = append(observed, def)
+			}
+		}
+		return observed
+	}
+	return append(defs, s.agentToolDefinitions(agent)...)
 }
 
 func phaseMessages(base []domain.Message, additions ...string) []domain.Message {
@@ -375,10 +407,10 @@ func checkpoint(run *domain.RunState, phase domain.RunPhase, summary string) dom
 }
 
 func (s *Service) maybeCompactRun(run *domain.RunState) {
-	if s.config.ContextEngine == nil || run == nil {
+	if s.contextEngine == nil || run == nil {
 		return
 	}
-	_, _ = s.config.ContextEngine.MaybeCompact(run)
+	_, _ = s.contextEngine.MaybeCompact(run)
 }
 
 func truncateSummary(content string) string {
@@ -637,10 +669,10 @@ func latestMergedVerification(run *domain.RunState) (domain.VerificationResult, 
 }
 
 func (s *Service) rememberRun(ctx context.Context, run *domain.RunState) error {
-	if s.config.MemoryStore == nil || run == nil {
+	if s.memory == nil || run == nil {
 		return nil
 	}
-	memory, err := s.config.MemoryStore.LoadMemory(ctx)
+	memory, err := s.memory.LoadMemory(ctx)
 	if err != nil {
 		return err
 	}
@@ -665,7 +697,7 @@ func (s *Service) rememberRun(ctx context.Context, run *domain.RunState) error {
 	for _, fact := range typedWorkspaceFacts(lastArtifacts(run.Artifacts, 8)) {
 		memory.StableFacts = appendOrReplaceWorkspaceFact(memory.StableFacts, fact)
 	}
-	return s.config.MemoryStore.SaveMemory(ctx, memory)
+	return s.memory.SaveMemory(ctx, memory)
 }
 
 func appendUnique(items []string, value string) []string {

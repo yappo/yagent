@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -14,147 +17,102 @@ import (
 	"yagent/internal/domain"
 )
 
-func newExecCommand(configPath *string, logPath *string) *cobra.Command {
-	var prompt string
-	var model string
-	var profile string
-	var stream bool
-	var format string
-	var showEvents bool
+type promptFlags struct {
+	prompt  string
+	model   string
+	profile string
+	stream  bool
+}
 
-	command := &cobra.Command{
-		Use:   "exec",
-		Short: "単発でプロンプトを実行",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			container, err := app.Build(*configPath, NewStdinApprover(), app.BuildOptions{LogPath: *logPath})
-			if err != nil {
-				return err
-			}
-			if container.Closer != nil {
-				defer container.Closer.Close()
-			}
+func (f *promptFlags) bind(cmd *cobra.Command) {
+	cmd.Flags().StringVar(&f.prompt, "prompt", "", "AI に送信するプロンプト")
+	cmd.Flags().StringVar(&f.model, "model", "", "使用するモデル名")
+	cmd.Flags().StringVar(&f.profile, "profile", "", "routing profile 名")
+	cmd.Flags().BoolVar(&f.stream, "stream", false, "ストリーミング応答を有効にする")
+	_ = cmd.MarkFlagRequired("prompt")
+}
 
-			result, err := container.Orchestrator.RunTurn(cmd.Context(), domain.TurnRequest{
-				Messages: []domain.Message{{Role: domain.RoleUser, Content: prompt}},
-				Model:    model,
-				Profile:  profile,
-				Stream:   stream,
-			})
-			if err != nil {
-				return err
-			}
-
-			return renderTurnResult(result, format, showEvents)
-		},
+func (f *promptFlags) request() domain.TurnRequest {
+	return domain.TurnRequest{
+		Messages: []domain.Message{{Role: domain.RoleUser, Content: f.prompt}},
+		Model:    f.model, Profile: f.profile, Stream: f.stream,
 	}
+}
 
-	command.Flags().StringVar(&prompt, "prompt", "", "AI に送信するプロンプト")
-	command.Flags().StringVar(&model, "model", "", "使用するモデル名")
-	command.Flags().StringVar(&profile, "profile", "", "routing profile 名")
-	command.Flags().BoolVar(&stream, "stream", false, "ストリーミング応答を有効にする")
-	command.Flags().StringVar(&format, "format", "text", "出力形式: text または json")
-	command.Flags().BoolVar(&showEvents, "show-events", false, "text 出力で実行イベント要約を表示する")
-	_ = command.MarkFlagRequired("prompt")
-
-	return command
+func newExecCommand(configPath *string, logPath *string) *cobra.Command {
+	var input promptFlags
+	cmd := newTurnCommand("exec", "単発でプロンプトを実行", configPath, logPath, func(ctx context.Context, runner domain.Orchestrator) (domain.TurnResult, error) {
+		return runner.RunTurn(ctx, input.request())
+	})
+	input.bind(cmd)
+	return cmd
 }
 
 func newContinueCommand(configPath *string, logPath *string) *cobra.Command {
+	var input promptFlags
 	var conversation string
-	var prompt string
-	var model string
-	var profile string
-	var stream bool
-	var format string
-	var showEvents bool
-
-	command := &cobra.Command{
-		Use:   "continue",
-		Short: "既存の会話を継続",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			container, err := app.Build(*configPath, NewStdinApprover(), app.BuildOptions{LogPath: *logPath})
-			if err != nil {
-				return err
-			}
-			if container.Closer != nil {
-				defer container.Closer.Close()
-			}
-
-			result, err := container.Orchestrator.ContinueConversation(cmd.Context(), domain.ConversationTurnRequest{
-				ConversationID: domain.ConversationID(conversation),
-				Messages:       []domain.Message{{Role: domain.RoleUser, Content: prompt}},
-				Model:          model,
-				Profile:        profile,
-				Stream:         stream,
-			})
-			if err != nil {
-				return err
-			}
-			return renderTurnResult(result, format, showEvents)
-		},
-	}
-
-	command.Flags().StringVar(&conversation, "conversation", "", "継続する conversation id")
-	command.Flags().StringVar(&prompt, "prompt", "", "AI に送信するプロンプト")
-	command.Flags().StringVar(&model, "model", "", "使用するモデル名")
-	command.Flags().StringVar(&profile, "profile", "", "routing profile 名")
-	command.Flags().BoolVar(&stream, "stream", false, "ストリーミング応答を有効にする")
-	command.Flags().StringVar(&format, "format", "text", "出力形式: text または json")
-	command.Flags().BoolVar(&showEvents, "show-events", false, "text 出力で実行イベント要約を表示する")
-	_ = command.MarkFlagRequired("conversation")
-	_ = command.MarkFlagRequired("prompt")
-	return command
+	cmd := newTurnCommand("continue", "既存の会話を継続", configPath, logPath, func(ctx context.Context, runner domain.Orchestrator) (domain.TurnResult, error) {
+		return runner.ContinueConversation(ctx, domain.ConversationTurnRequest{
+			ConversationID: domain.ConversationID(conversation),
+			TurnRequest:    input.request(),
+		})
+	})
+	input.bind(cmd)
+	cmd.Flags().StringVar(&conversation, "conversation", "", "継続する conversation id")
+	_ = cmd.MarkFlagRequired("conversation")
+	return cmd
 }
 
 func newRecoverCommand(configPath *string, logPath *string) *cobra.Command {
 	var workflow string
+	cmd := newTurnCommand("recover", "中断した workflow を復旧", configPath, logPath, func(ctx context.Context, runner domain.Orchestrator) (domain.TurnResult, error) {
+		return runner.RecoverWorkflow(ctx, domain.WorkflowRecoveryRequest{WorkflowID: domain.WorkflowID(workflow)})
+	})
+	cmd.Flags().StringVar(&workflow, "workflow", "", "復旧する workflow id")
+	_ = cmd.MarkFlagRequired("workflow")
+	return cmd
+}
+
+func newTurnCommand(name, description string, configPath, logPath *string, execute func(context.Context, domain.Orchestrator) (domain.TurnResult, error)) *cobra.Command {
 	var format string
 	var showEvents bool
-
-	command := &cobra.Command{
-		Use:   "recover",
-		Short: "中断した workflow を復旧",
+	cmd := &cobra.Command{
+		Use:   name,
+		Short: description,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			container, err := app.Build(*configPath, NewStdinApprover(), app.BuildOptions{LogPath: *logPath})
 			if err != nil {
 				return err
 			}
-			if container.Closer != nil {
-				defer container.Closer.Close()
-			}
-
-			result, err := container.Orchestrator.RecoverWorkflow(cmd.Context(), domain.WorkflowRecoveryRequest{
-				WorkflowID: domain.WorkflowID(workflow),
-			})
+			defer container.Close()
+			result, err := execute(cmd.Context(), container.Orchestrator)
 			if err != nil {
 				return err
 			}
-			return renderTurnResult(result, format, showEvents)
+			return renderTurnResult(cmd.OutOrStdout(), result, format, showEvents)
 		},
 	}
-
-	command.Flags().StringVar(&workflow, "workflow", "", "復旧する workflow id")
-	command.Flags().StringVar(&format, "format", "text", "出力形式: text または json")
-	command.Flags().BoolVar(&showEvents, "show-events", false, "text 出力で実行イベント要約を表示する")
-	_ = command.MarkFlagRequired("workflow")
-	return command
+	cmd.Flags().StringVar(&format, "format", "text", "出力形式: text または json")
+	cmd.Flags().BoolVar(&showEvents, "show-events", false, "text 出力で実行イベント要約を表示する")
+	return cmd
 }
 
-func renderTurnResult(result domain.TurnResult, format string, showEvents bool) error {
+func renderTurnResult(out io.Writer, result domain.TurnResult, format string, showEvents bool) error {
 	switch format {
 	case "text":
-		fmt.Print(renderExecText(result, showEvents))
+		_, err := fmt.Fprint(out, renderExecText(result, showEvents))
+		return err
 	case "json":
 		output := execOutputFromResult(result)
 		data, err := json.MarshalIndent(output, "", "  ")
 		if err != nil {
 			return err
 		}
-		fmt.Println(string(data))
+		_, err = fmt.Fprintln(out, string(data))
+		return err
 	default:
 		return fmt.Errorf("unsupported format %q", format)
 	}
-	return nil
 }
 
 type execOutput struct {
@@ -518,6 +476,7 @@ type stdinPatternApproval struct {
 }
 
 type StdinApprover struct {
+	mu               sync.Mutex
 	sessionApprovals map[string]bool
 	patternApprovals []stdinPatternApproval
 }
@@ -529,39 +488,41 @@ func NewStdinApprover() *StdinApprover {
 }
 
 func (a *StdinApprover) Approve(ctx context.Context, request domain.PermissionRequest) (domain.PermissionDecision, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	key := cliApprovalKey(request)
 	if a.sessionApprovals[key] || a.hasPatternApproval(request) {
 		return domain.PermissionAllowSession, nil
 	}
 
-	fmt.Printf("%sを実行しますか？ファイル：%s\n", request.Operation, request.Resource)
-	fmt.Printf("requester: %s (%s)\n", cliPermissionRequesterLabel(request), cliPermissionRequesterType(request))
+	fmt.Fprintf(os.Stderr, "%sを実行しますか？ファイル：%s\n", request.Operation, request.Resource)
+	fmt.Fprintf(os.Stderr, "requester: %s (%s)\n", cliPermissionRequesterLabel(request), cliPermissionRequesterType(request))
 	if request.Summary != "" {
-		fmt.Printf("summary: %s\n", request.Summary)
+		fmt.Fprintf(os.Stderr, "summary: %s\n", request.Summary)
 	}
 	if request.Purpose != "" {
-		fmt.Printf("purpose: %s\n", request.Purpose)
+		fmt.Fprintf(os.Stderr, "purpose: %s\n", request.Purpose)
 	}
 	if request.Risk != "" || request.Scope != "" {
-		fmt.Printf("risk: %s  scope: %s\n", fallbackCLIString(request.Risk), fallbackCLIString(request.Scope))
+		fmt.Fprintf(os.Stderr, "risk: %s  scope: %s\n", fallbackCLIString(request.Risk), fallbackCLIString(request.Scope))
 	}
 	if changes := cliPermissionChangeSummary(request); changes != "" {
-		fmt.Printf("changes: %s\n", changes)
+		fmt.Fprintf(os.Stderr, "changes: %s\n", changes)
 	}
 	if len(request.SideEffects) > 0 {
-		fmt.Printf("effects: %s\n", strings.Join(request.SideEffects, ", "))
+		fmt.Fprintf(os.Stderr, "effects: %s\n", strings.Join(request.SideEffects, ", "))
 	}
 	if preview := strings.TrimSpace(request.Preview); preview != "" {
 		label := strings.TrimSpace(request.PreviewKind)
 		if label == "" {
 			label = "preview"
 		}
-		fmt.Printf("%s:\n%s\n", label, preview)
+		fmt.Fprintf(os.Stderr, "%s:\n%s\n", label, preview)
 	}
 	if domain.PermissionRequestSupportsPatternApproval(request) {
-		fmt.Print("[1] 今回だけ許可  [2] 同じ操作を以後許可  [3] ファイルパターン指定で以後許可  [4] 拒否: ")
+		fmt.Fprint(os.Stderr, "[1] 今回だけ許可  [2] 同じ操作を以後許可  [3] ファイルパターン指定で以後許可  [4] 拒否: ")
 	} else {
-		fmt.Print("[1] 今回だけ許可  [2] 同じ操作を以後許可  [3] 拒否: ")
+		fmt.Fprint(os.Stderr, "[1] 今回だけ許可  [2] 同じ操作を以後許可  [3] 拒否: ")
 	}
 	var input string
 	fmt.Scanln(&input)
@@ -573,7 +534,7 @@ func (a *StdinApprover) Approve(ctx context.Context, request domain.PermissionRe
 		return domain.PermissionAllowSession, nil
 	case "3":
 		if domain.PermissionRequestSupportsPatternApproval(request) {
-			fmt.Print("許可するパターン (例: *.go / internal/*): ")
+			fmt.Fprint(os.Stderr, "許可するパターン (例: *.go / internal/*): ")
 			var patternValue string
 			fmt.Scanln(&patternValue)
 			patternValue = strings.TrimSpace(patternValue)

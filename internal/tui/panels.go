@@ -325,7 +325,7 @@ func (m model) renderVerificationPanel() string {
 
 func (m model) renderMemoryPanel() string {
 	lines := m.renderPanelSummary()
-	if m.memoryStore == nil {
+	if m.session.Memory == nil {
 		lines = append(lines, "", "(memory store unavailable)")
 		return strings.Join(lines, "\n")
 	}

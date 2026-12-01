@@ -181,3 +181,38 @@ func TestRunDryRunDoesNotWriteFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestQwenM4SetupUsesOneLocalModel(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Run(Options{WorkDir: dir, LocalPreset: "qwen36-m4", WriteConfig: true}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(filepath.Join(dir, DefaultConfigPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Harness.SingleWorker || cfg.Execution.MaxParallelAgents != 1 || len(cfg.Server.Servers) != 1 || cfg.Server.Servers[0].Model != "qwen3.6-35b-a3b" {
+		t.Fatalf("unexpected local execution configuration: %+v %+v %+v", cfg.Execution, cfg.Harness, cfg.Server)
+	}
+	for _, name := range []string{"fast", "strong"} {
+		profile := cfg.Routing.Profiles[name]
+		if profile.Server != "local" || profile.Model != cfg.Server.Servers[0].Model || profile.FallbackServer != "" {
+			t.Fatalf("profile %s: %+v", name, profile)
+		}
+	}
+}
+
+func TestSmallQwenSetupDisablesThinkingOnLocalServer(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Run(Options{WorkDir: dir, LocalPreset: "qwen35-m4", WriteConfig: true}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(filepath.Join(dir, DefaultConfigPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := cfg.Server.Servers[0]
+	if len(cfg.Server.Servers) != 1 || server.Model != "qwen3.5-4b" || server.Generation.ReasoningEffort != "none" || !cfg.Harness.SingleWorker {
+		t.Fatalf("unexpected small Qwen config: %+v", cfg)
+	}
+}

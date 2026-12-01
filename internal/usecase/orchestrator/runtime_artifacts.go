@@ -49,8 +49,8 @@ func (s *Service) buildRepoMapEntries(ctx context.Context, run *domain.RunState)
 		add(path, repoMapKind(path), "messages", "mentioned in recent request")
 	}
 
-	if s.config.RuntimeStore != nil {
-		if observations, err := s.config.RuntimeStore.ListObservations(ctx, 24); err == nil {
+	if s.runtime != nil {
+		if observations, err := s.runtime.ListObservations(ctx, 24); err == nil {
 			for _, observation := range observations {
 				for _, path := range observation.ReadSet {
 					add(path, repoMapKind(path), "observation:"+observation.ToolName, observation.Summary)
@@ -59,8 +59,8 @@ func (s *Service) buildRepoMapEntries(ctx context.Context, run *domain.RunState)
 		}
 	}
 
-	if s.config.MemoryStore != nil {
-		if memory, err := s.config.MemoryStore.LoadMemory(ctx); err == nil && memory != nil {
+	if s.memory != nil {
+		if memory, err := s.memory.LoadMemory(ctx); err == nil && memory != nil {
 			for _, fact := range memory.StableFacts {
 				if path, ok := workspaceFactPath(fact); ok {
 					add(path, repoMapKind(path), "memory", fact.Summary, fact.Kind)
@@ -101,18 +101,18 @@ func repoMapKind(path string) string {
 }
 
 func (s *Service) buildChangeSetArtifact(ctx context.Context, run *domain.RunState, phase domain.RunPhase, agentID string, since time.Time) domain.RunArtifact {
-	if run == nil || s.config.RuntimeStore == nil {
+	if run == nil || s.runtime == nil {
 		return domain.RunArtifact{}
 	}
-	mutations, err := s.config.RuntimeStore.ListMutations(ctx, 128)
+	mutations, err := s.runtime.ListMutations(ctx, 128)
 	if err != nil {
 		return domain.RunArtifact{}
 	}
-	executions, err := s.config.RuntimeStore.ListExecutions(ctx, 256)
+	executions, err := s.runtime.ListExecutions(ctx, 256)
 	if err != nil {
 		return domain.RunArtifact{}
 	}
-	snapshot, _ := s.config.RuntimeStore.LoadWorkspaceSnapshot(ctx)
+	snapshot, _ := s.runtime.LoadWorkspaceSnapshot(ctx)
 
 	files := []domain.ChangeSetFile{}
 	seen := map[string]struct{}{}
@@ -173,10 +173,10 @@ func (s *Service) buildChangeSetArtifact(ctx context.Context, run *domain.RunSta
 }
 
 func (s *Service) buildPermissionAuditArtifact(ctx context.Context, run *domain.RunState, phase domain.RunPhase) domain.RunArtifact {
-	if run == nil || s.config.RuntimeStore == nil {
+	if run == nil || s.runtime == nil {
 		return domain.RunArtifact{}
 	}
-	items, err := s.config.RuntimeStore.ListScratch(ctx, 512)
+	items, err := s.runtime.ListScratch(ctx, 512)
 	if err != nil {
 		return domain.RunArtifact{}
 	}

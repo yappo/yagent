@@ -30,13 +30,6 @@ type workUnitOutcome struct {
 	err              error
 }
 
-func (s *Service) runWorkGraph(ctx context.Context, run *domain.RunState, plan *domain.ExecutionPlan, request domain.TurnRequest) (domain.AgentResult, []domain.ExecutionEvent, error) {
-	if s.config.WorkflowStore == nil {
-		return domain.AgentResult{}, nil, fmt.Errorf("durable workflow store is required")
-	}
-	return s.runDurableWorkGraph(ctx, run, plan, request)
-}
-
 func (s *Service) executeWorkUnit(ctx context.Context, run *domain.RunState, plan *domain.ExecutionPlan, request domain.TurnRequest, unit domain.WorkUnit, state graphExecutionState, lease domain.LeaseCredential) workUnitOutcome {
 	switch unit.Kind {
 	case "preparation":
@@ -55,7 +48,7 @@ func (s *Service) executeWorkUnit(ctx context.Context, run *domain.RunState, pla
 }
 
 func (s *Service) executePreparationUnit(ctx context.Context, run *domain.RunState, plan *domain.ExecutionPlan, request domain.TurnRequest, unit domain.WorkUnit, lease domain.LeaseCredential) workUnitOutcome {
-	agent, ok := s.catalog.Resolve(unit.Role)
+	agent, ok := s.resolveRole(run, unit.Role)
 	if !ok {
 		return workUnitOutcome{unit: unit, skipped: true, skippedSummary: "preparation agent unavailable"}
 	}
@@ -79,16 +72,25 @@ func (s *Service) executePreparationUnit(ctx context.Context, run *domain.RunSta
 
 func (s *Service) executePrimaryUnit(ctx context.Context, run *domain.RunState, plan *domain.ExecutionPlan, request domain.TurnRequest, unit domain.WorkUnit, lease domain.LeaseCredential) workUnitOutcome {
 	agentID := fallbackString(plan.Primary.AgentID, unit.Role)
-	primary, ok := s.catalog.Resolve(agentID)
+	primary, ok := s.resolveRole(run, agentID)
 	if !ok {
 		return workUnitOutcome{unit: unit, err: fmt.Errorf("primary agent %q が見つかりません", agentID)}
+	}
+	if run.SingleWorker {
+		switch plan.TaskKind {
+		case domain.TaskKindQuestion, domain.TaskKindResearch, domain.TaskKindReview, domain.TaskKindCasual:
+			primary.ObserveOnly = true
+		}
 	}
 	messages := evidenceMessages(cloneMessages(run.Messages), "Execution plan:\n"+stablePlanJSON(plan))
 	if bundle, ok := latestArtifactOfKind(run.Artifacts, "evidence_bundle"); ok {
 		messages = evidenceMessages(messages, "Evidence bundle:\n"+bundle.Summary)
 	}
 	taskBrief := workUnitTaskBrief(unit)
-	result, err := s.runAgent(ctx, s.workUnitInvocation(run, primary, request, unit, lease, messages, taskBrief), 0)
+	invocation := s.workUnitInvocation(run, primary, request, unit, lease, messages, taskBrief)
+	invocation.SourceChecks = plan.SourceChecks
+	invocation.RequireObservation = run.SingleWorker && (len(plan.SourceChecks) > 0 || plan.TaskKind == domain.TaskKindResearch || plan.TaskKind == domain.TaskKindReview)
+	result, err := s.runAgent(ctx, invocation, 0)
 	if err != nil {
 		return workUnitOutcome{unit: unit, err: err}
 	}
@@ -108,14 +110,28 @@ func (s *Service) executePrimaryUnit(ctx context.Context, run *domain.RunState, 
 }
 
 func (s *Service) executeVerificationUnit(ctx context.Context, run *domain.RunState, plan *domain.ExecutionPlan, request domain.TurnRequest, unit domain.WorkUnit, state graphExecutionState, lease domain.LeaseCredential) workUnitOutcome {
-	agent, ok := s.catalog.Resolve(unit.Role)
+	agent, ok := s.resolveRole(run, unit.Role)
 	if !ok {
 		return workUnitOutcome{unit: unit, skipped: true, skippedSummary: "verification agent unavailable"}
 	}
-	agent = withVerificationInstruction(agent)
+	if !run.SingleWorker {
+		agent = withVerificationInstruction(agent)
+	}
+	requireCommand := run.SingleWorker && len(plan.Verify) == 1 && (plan.TaskKind == domain.TaskKindTest || plan.TaskKind == domain.TaskKindMutate)
 	execution := latestExecutionForAttempt(state.latestExecution, maxInt(1, unit.Attempt))
 	input := evidenceMessages(run.Messages, "Execution summary:\n"+execution.Message.Content, "Execution plan:\n"+stablePlanJSON(plan))
+	var priorCheck bool
+	if requireCommand {
+		agent.Instruction += "\nVerify that the actual command result checks the user's goal. If no applicable successful check is recorded after the last change, use task_run to run the applicable declared check."
+		if check, ok := latestCommandEvidence(run.Artifacts); ok {
+			priorCheck = check.Success
+			input = evidenceMessages(input, fmt.Sprintf("Recorded task_run %s, success=%t:\n%s", check.NormalizedArgs, check.Success, evidenceExcerpt(check.Output, 2400)))
+		}
+	}
 	taskBrief := workUnitTaskBrief(unit)
+	if run.SingleWorker {
+		taskBrief = "Check the already-performed work against the user's goal. Judge the recorded observations and check results."
+	}
 	invocation := s.workUnitInvocation(run, agent, request, unit, lease, input, taskBrief)
 	invocation.Context.ExpectedOutput = verificationOutputContract()
 	invocation.ResponseFormat = verificationResponseFormat()
@@ -124,14 +140,41 @@ func (s *Service) executeVerificationUnit(ctx context.Context, run *domain.RunSt
 		return workUnitOutcome{unit: unit, err: err}
 	}
 	parsed := parseVerification(result.Message.Content, agent.ID, maxInt(1, unit.Attempt))
-	artifact := newVerificationArtifact(run, domain.RunPhaseVerify, agent.ID, agent.Name+" verification", result.Message.Content, parsed)
+	needsAttention := ""
+	if requireCommand && parsed.Status == "pass" && !verifiedCommand(result.Events, priorCheck) {
+		parsed.Status = "fail"
+		parsed.Summary = "検証担当がコマンドの成功を確認できなかったため、テスト成功として扱えません。"
+		parsed.RepairBrief = ""
+		needsAttention = parsed.Summary
+	}
+	content := result.Message.Content
+	if needsAttention != "" {
+		content = needsAttention
+	}
+	artifact := newVerificationArtifact(run, domain.RunPhaseVerify, agent.ID, agent.Name+" verification", content, parsed)
 	parsed.ArtifactID = artifact.ID
 	return workUnitOutcome{
-		unit:         unit,
-		result:       result,
-		verification: &parsed,
-		artifacts:    []domain.RunArtifact{artifact},
+		unit:           unit,
+		result:         result,
+		verification:   &parsed,
+		needsAttention: needsAttention,
+		artifacts:      []domain.RunArtifact{artifact},
 	}
+}
+
+func verifiedCommand(events []domain.ExecutionEvent, passed bool) bool {
+	for _, event := range events {
+		if event.Detail != "task_run" {
+			continue
+		}
+		switch event.Type {
+		case "tool_called", "tool_reused":
+			passed = event.Status == "done"
+		case "tool_failed", "tool_action_failed":
+			passed = false
+		}
+	}
+	return passed
 }
 
 func (s *Service) executeRecoveryUnit(ctx context.Context, run *domain.RunState, plan *domain.ExecutionPlan, request domain.TurnRequest, unit domain.WorkUnit, state graphExecutionState, lease domain.LeaseCredential) workUnitOutcome {
@@ -139,7 +182,7 @@ func (s *Service) executeRecoveryUnit(ctx context.Context, run *domain.RunState,
 	if !ok || strings.EqualFold(verification.Status, "pass") {
 		return workUnitOutcome{unit: unit, skipped: true, skippedSummary: "recovery skipped because verification passed"}
 	}
-	coder, ok := s.catalog.Resolve(unit.Role)
+	coder, ok := s.resolveRole(run, unit.Role)
 	if !ok {
 		return workUnitOutcome{unit: unit, err: fmt.Errorf("recovery agent %q が見つかりません", unit.Role)}
 	}
@@ -171,11 +214,25 @@ func (s *Service) executeFinalizeUnit(ctx context.Context, run *domain.RunState,
 	if plan.Finalize == nil || plan.Finalize.AgentID == "" {
 		return workUnitOutcome{unit: unit, skipped: true}
 	}
-	manager, ok := s.catalog.Resolve(plan.Finalize.AgentID)
+	manager, ok := s.resolveRole(run, plan.Finalize.AgentID)
 	if !ok {
 		return workUnitOutcome{unit: unit, err: fmt.Errorf("finalize agent %q が見つかりません", plan.Finalize.AgentID)}
 	}
-	manager = withFinalResponseInstruction(manager)
+	if run.SingleWorker {
+		reason := missingCompletionEvidence(plan.TaskKind, run.Artifacts)
+		if reason == "" {
+			if missing := uncheckedSources(plan.SourceChecks, run.Artifacts); len(missing) > 0 {
+				reason = "依頼にある調査対象を確認できませんでした: " + strings.Join(missing, ", ")
+			}
+		}
+		if reason != "" {
+			msg := domain.Message{Role: domain.RoleAssistant, AgentID: manager.ID, Content: reason}
+			return workUnitOutcome{unit: unit, result: domain.AgentResult{Message: msg}, needsAttention: reason}
+		}
+	}
+	if !run.SingleWorker {
+		manager = withFinalResponseInstruction(manager)
+	}
 	execution := latestExecutionForAttempt(state.latestExecution, maxInt(1, unit.Attempt))
 	verification := latestVerificationForAttempt(state.mergedVerification, maxInt(1, unit.Attempt))
 	input := evidenceMessages(run.Messages,
@@ -189,16 +246,56 @@ func (s *Service) executeFinalizeUnit(ctx context.Context, run *domain.RunState,
 	invocation.Context.ToolState = domain.ToolState{CurrentAgentID: manager.ID, ReadOnly: true}
 	invocation.Context.ExpectedOutput = finalResponseOutputContract()
 	invocation.ResponseFormat = finalResponseResponseFormat()
-	result, err := s.runAgent(ctx, invocation, 0)
-	if err != nil {
-		return workUnitOutcome{unit: unit, err: err}
+	var sources []answerSource
+	if run.SingleWorker {
+		sources = answerSources(run.Artifacts)
+		if len(sources) == 0 {
+			return workUnitOutcome{unit: unit, needsAttention: "回答の根拠となる実行記録がありません。"}
+		}
+		configureLocalAnswer(&invocation, sources)
+		if len(plan.SourceChecks) > 0 {
+			invocation.Context.ExpectedOutput["requested_sources"] = sortedSourceNames(plan.SourceChecks)
+		}
 	}
-	result.Message = normalizeFinalResponseMessage(result.Message)
+	var result domain.AgentResult
+	var events []domain.ExecutionEvent
+	for attempt := 0; ; attempt++ {
+		var err error
+		result, err = s.runAgent(ctx, invocation, 0)
+		events = append(events, result.Events...)
+		result.Events = events
+		if err != nil {
+			return workUnitOutcome{unit: unit, result: result, err: err}
+		}
+		if !run.SingleWorker {
+			result.Message = normalizeFinalResponseMessage(result.Message)
+			break
+		}
+		message, err := localAnswerMessage(result.Message, sources)
+		if err == nil {
+			if paths := ungroundedRepositoryPaths(run, message.Content); len(paths) > 0 {
+				err = fmt.Errorf("次のパスを裏づける実行記録がありません: %s", strings.Join(paths, ", "))
+			}
+		}
+		if err == nil {
+			result.Message = message
+			break
+		}
+		if attempt == 1 {
+			result.Message.Content = err.Error()
+			return workUnitOutcome{unit: unit, result: result, needsAttention: err.Error()}
+		}
+		// Finalization has no tools. Rewriting a rejected answer cannot
+		// repeat filesystem edits or processes.
+		invocation.RunID = newRuntimeID(manager.ID)
+		invocation.Context.TaskBrief = "Rewrite the answer using only the supplied source labels and observed paths. Omit unsupported details."
+		invocation.Messages = evidenceMessages(invocation.Messages, "Validation of the previous answer:\n"+err.Error())
+	}
 	needsAttention := ""
 	if strings.EqualFold(verification.Status, "fail") {
 		needsAttention = fallbackString(strings.TrimSpace(verification.Summary), "verification failed")
 	}
-	if ungrounded := ungroundedRepositoryPaths(run, result.Message.Content); len(ungrounded) > 0 {
+	if ungrounded := ungroundedRepositoryPaths(run, result.Message.Content); !run.SingleWorker && len(ungrounded) > 0 {
 		needsAttention = "final response claimed unobserved repository paths: " + strings.Join(ungrounded, ", ")
 	}
 	if issue := finalResponseGroundingIssue(run, result.Message); issue != "" {

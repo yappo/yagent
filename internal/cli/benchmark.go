@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,7 +14,6 @@ import (
 	"yagent/internal/app"
 	"yagent/internal/config"
 	"yagent/internal/domain"
-	"yagent/internal/infra/state"
 	benchmarkusecase "yagent/internal/usecase/benchmark"
 	"yagent/internal/usecase/llmcheck"
 )
@@ -120,9 +118,7 @@ func newBenchmarkCommand(configPath *string, logPath *string) *cobra.Command {
 				return nil, nil, err
 			}
 			closeFn := func() {
-				if container.Closer != nil {
-					_ = container.Closer.Close()
-				}
+				_ = container.Close()
 			}
 			return container.Orchestrator, closeFn, nil
 		})
@@ -183,15 +179,7 @@ func saveBenchmarkArtifact(ctx context.Context, cfg config.Config, report benchm
 	if !cfg.Memory.Enabled {
 		return nil, domain.RunArtifact{}, fmt.Errorf("memory.enabled=false のため benchmark artifact を保存できません")
 	}
-	stateDir := cfg.Memory.StateDir
-	if !filepath.IsAbs(stateDir) {
-		pwd, err := os.Getwd()
-		if err != nil {
-			return nil, domain.RunArtifact{}, err
-		}
-		stateDir = filepath.Join(pwd, stateDir)
-	}
-	store, err := state.NewFileStore(stateDir)
+	store, err := app.OpenStateStore(cfg.Memory, "")
 	if err != nil {
 		return nil, domain.RunArtifact{}, err
 	}

@@ -49,7 +49,7 @@ type Backend struct {
 	args   []string
 }
 
-func New(cfg config.ProcessIsolationConfig) (*Backend, error) {
+func New(cfg config.ProcessIsolationConfig) (Wrapper, error) {
 	backend := strings.TrimSpace(cfg.Backend)
 	runner := strings.TrimSpace(cfg.Runner)
 	if backend != "" && runner != "" {

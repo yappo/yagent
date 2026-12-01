@@ -19,7 +19,7 @@ func TestDurableRuntimeSimplePrimarySuccessAdvancesProjection(t *testing.T) {
 		"coder": {{Message: domain.Message{Role: domain.RoleAssistant, Content: "primary complete"}}},
 	}}, &fakeToolExecutor{}, fakeCatalog{agents: map[string]domain.AgentSpec{"coder": {ID: "coder", Name: "Coder"}}})
 
-	result, _, err := service.runWorkGraph(context.Background(), run, plan, domain.TurnRequest{})
+	result, _, err := executePlannedTestWorkflow(t, service, run)
 	if err != nil {
 		t.Fatalf("runWorkGraph() error = %v", err)
 	}
@@ -49,7 +49,11 @@ func TestDurableOutcomeRequiresAttentionForAmbiguousMutation(t *testing.T) {
 func TestRecoverLostDurableBatchReconcilesExpiredReadOnlyExecution(t *testing.T) {
 	snapshot := durableReadySnapshot(t)
 	store := &coordinatorWorkflowStore{snapshot: snapshot, hasSnapshot: true}
-	service := newTestService(nil, nil, nil, Config{WorkflowStore: store, WorkerID: "worker-sleep", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 1})
+	service := newTestService(Dependencies{WorkflowStore: store}, Config{
+		WorkerID:              "worker-sleep",
+		WorkflowLeaseDuration: time.Minute,
+		MaxParallelAgents:     1,
+	})
 	claimedAt := time.Now().Add(-2 * time.Minute)
 	batch, err := service.claimAndStartDurableBatch(context.Background(), snapshot.Workflow.ID, claimedAt)
 	if err != nil {
@@ -70,7 +74,7 @@ func TestRecoverLostDurableBatchReconcilesExpiredReadOnlyExecution(t *testing.T)
 }
 
 func TestRecoverLostDurableBatchRejectsUnrelatedHeartbeatFailure(t *testing.T) {
-	service := newTestService(nil, nil, nil, Config{WorkflowStore: &coordinatorWorkflowStore{}})
+	service := newTestService(Dependencies{WorkflowStore: &coordinatorWorkflowStore{}}, Config{})
 	want := fmt.Errorf("storage unavailable")
 	if _, err := service.recoverLostDurableBatch(context.Background(), "workflow", want, time.Now()); !errors.Is(err, want) {
 		t.Fatalf("recoverLostDurableBatch() error = %v, want %v", err, want)
@@ -83,7 +87,7 @@ func TestDurableRuntimeReconcilesLeaseExpiryDetectedAtFinish(t *testing.T) {
 	service, store, run := newDurableRuntimeService(t, plan, model, &fakeToolExecutor{}, fakeCatalog{agents: map[string]domain.AgentSpec{"coder": {ID: "coder", Name: "Coder"}}})
 	model.store = store
 
-	result, _, err := service.runWorkGraph(context.Background(), run, plan, domain.TurnRequest{})
+	result, _, err := executePlannedTestWorkflow(t, service, run)
 	if err != nil {
 		t.Fatalf("runWorkGraph() error = %v", err)
 	}
@@ -102,12 +106,16 @@ func TestRunTurnUsesDurableWorkflowAuthority(t *testing.T) {
 	model := &fakeModelClient{responses: map[string][]domain.ModelResponse{
 		"manager": {{Message: domain.Message{Role: domain.RoleAssistant, Content: "durable answer"}}},
 	}}
-	service := newTestService(
-		model,
-		&fakeToolExecutor{},
-		fakeCatalog{agents: map[string]domain.AgentSpec{"manager": {ID: "manager", Name: "Manager"}}},
-		Config{WorkflowStore: store, WorkerID: "worker-run-turn", WorkflowLeaseDuration: time.Minute, DisablePhaseHarness: true},
-	)
+	service := newTestService(Dependencies{
+		Model:         model,
+		Tools:         &fakeToolExecutor{},
+		Agents:        fakeCatalog{agents: map[string]domain.AgentSpec{"manager": {ID: "manager", Name: "Manager"}}},
+		WorkflowStore: store,
+	}, Config{
+		WorkerID:              "worker-run-turn",
+		WorkflowLeaseDuration: time.Minute,
+		DisablePhaseHarness:   true,
+	})
 
 	result, err := service.RunTurn(context.Background(), domain.TurnRequest{Messages: []domain.Message{{Role: domain.RoleUser, Content: "answer durably"}}})
 	if err != nil {
@@ -138,9 +146,18 @@ func TestContinueConversationStartsNewWorkflowWithPriorTurnContext(t *testing.T)
 			managerRequests = append(managerRequests, request)
 		}
 	}}
-	service := newTestService(model, &fakeToolExecutor{}, fakeCatalog{agents: map[string]domain.AgentSpec{"manager": {ID: "manager", Name: "Manager"}}}, Config{
-		WorkflowStore: store, RunStore: store, RuntimeStore: store, ConversationStore: store,
-		WorkerID: "conversation-worker", WorkflowLeaseDuration: time.Minute, DisablePhaseHarness: true,
+	service := newTestService(Dependencies{
+		Model:             model,
+		Tools:             &fakeToolExecutor{},
+		Agents:            fakeCatalog{agents: map[string]domain.AgentSpec{"manager": {ID: "manager", Name: "Manager"}}},
+		WorkflowStore:     store,
+		RunStore:          store,
+		RuntimeStore:      store,
+		ConversationStore: store,
+	}, Config{
+		WorkerID:              "conversation-worker",
+		WorkflowLeaseDuration: time.Minute,
+		DisablePhaseHarness:   true,
 	})
 
 	first, err := service.RunTurn(context.Background(), domain.TurnRequest{Messages: []domain.Message{{Role: domain.RoleUser, Content: "first question"}}})
@@ -148,7 +165,8 @@ func TestContinueConversationStartsNewWorkflowWithPriorTurnContext(t *testing.T)
 		t.Fatal(err)
 	}
 	second, err := service.ContinueConversation(context.Background(), domain.ConversationTurnRequest{
-		ConversationID: first.Run.ConversationID, Messages: []domain.Message{{Role: domain.RoleUser, Content: "follow up"}},
+		ConversationID: first.Run.ConversationID,
+		TurnRequest:    domain.TurnRequest{Messages: []domain.Message{{Role: domain.RoleUser, Content: "follow up"}}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -183,11 +201,21 @@ func TestConversationContinuationRecoversTerminalOutputAfterFinalIndexWriteFailu
 			managerRequests = append(managerRequests, request)
 		}
 	}}
-	service := newTestService(model, &fakeToolExecutor{}, fakeCatalog{agents: map[string]domain.AgentSpec{
-		"manager": {ID: "manager", Name: "Manager"},
-	}}, Config{
-		WorkflowStore: store, RunStore: store, RuntimeStore: store, ConversationStore: conversations,
-		TraceSink: trace, WorkerID: "conversation-recovery-worker", WorkflowLeaseDuration: time.Minute, DisablePhaseHarness: true,
+	service := newTestService(Dependencies{
+		Model: model,
+		Tools: &fakeToolExecutor{},
+		Agents: fakeCatalog{agents: map[string]domain.AgentSpec{
+			"manager": {ID: "manager", Name: "Manager"},
+		}},
+		WorkflowStore:     store,
+		RunStore:          store,
+		RuntimeStore:      store,
+		ConversationStore: conversations,
+		TraceSink:         trace,
+	}, Config{
+		WorkerID:              "conversation-recovery-worker",
+		WorkflowLeaseDuration: time.Minute,
+		DisablePhaseHarness:   true,
 	})
 
 	first, err := service.RunTurn(context.Background(), domain.TurnRequest{Messages: []domain.Message{{Role: domain.RoleUser, Content: "first question"}}})
@@ -199,7 +227,7 @@ func TestConversationContinuationRecoversTerminalOutputAfterFinalIndexWriteFailu
 	}
 	second, err := service.ContinueConversation(context.Background(), domain.ConversationTurnRequest{
 		ConversationID: first.Run.ConversationID,
-		Messages:       []domain.Message{{Role: domain.RoleUser, Content: "continue"}},
+		TurnRequest:    domain.TurnRequest{Messages: []domain.Message{{Role: domain.RoleUser, Content: "continue"}}},
 	})
 	if err != nil {
 		t.Fatalf("continuation could not recover output from workflow snapshot: %v", err)
@@ -227,7 +255,12 @@ func TestRunTurnStopsBeforeModelWhenConversationIntentCannotBeSaved(t *testing.T
 	model := &fakeModelClient{inspect: func(domain.ModelRequest) {
 		t.Fatal("model must not run before conversation intent is durable")
 	}}
-	service := newTestService(model, &fakeToolExecutor{}, fakeCatalog{}, Config{ConversationStore: conversations})
+	service := newTestService(Dependencies{
+		Model:             model,
+		Tools:             &fakeToolExecutor{},
+		Agents:            fakeCatalog{},
+		ConversationStore: conversations,
+	}, Config{})
 
 	_, err = service.RunTurn(context.Background(), domain.TurnRequest{Messages: []domain.Message{{Role: domain.RoleUser, Content: "hello"}}})
 	if err == nil || !strings.Contains(err.Error(), "conversation turn intent") {
@@ -243,7 +276,7 @@ func TestArtifactIDsAreUniqueUnderConcurrency(t *testing.T) {
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			ids <- newArtifactID()
+			ids <- newRuntimeID("artifact")
 		}()
 	}
 	group.Wait()
@@ -260,7 +293,7 @@ func TestArtifactIDsAreUniqueUnderConcurrency(t *testing.T) {
 func TestRecoverWorkflowResumesExistingPendingSnapshot(t *testing.T) {
 	plan := durableRuntimePlan()
 	_, store, run := newDurableRuntimeService(t, plan, &fakeModelClient{}, &fakeToolExecutor{}, fakeCatalog{})
-	seed := durableRunSeed{messages: cloneMessages(run.Messages), model: "stored-model", profile: "stored-profile", capabilities: []string{"repo-read"}, stream: true}
+	seed := domain.WorkflowInputArtifactPayload{Messages: cloneMessages(run.Messages), Model: "stored-model", Profile: "stored-profile", EnabledCapabilities: []string{"repo-read"}, Stream: true}
 	initial, err := buildInitialWorkflowSnapshot(run, seed, time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -270,7 +303,16 @@ func TestRecoverWorkflowResumesExistingPendingSnapshot(t *testing.T) {
 	model := &fakeModelClient{responses: map[string][]domain.ModelResponse{
 		"coder": {{Message: domain.Message{Role: domain.RoleAssistant, Content: "resumed result"}}},
 	}, inspect: func(request domain.ModelRequest) { gotModel = request.Model }}
-	restarted := newTestService(model, &fakeToolExecutor{}, fakeCatalog{agents: map[string]domain.AgentSpec{"coder": {ID: "coder", Name: "Coder"}}}, Config{WorkflowStore: store, WorkerID: "restarted-worker", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 1})
+	restarted := newTestService(Dependencies{
+		Model:         model,
+		Tools:         &fakeToolExecutor{},
+		Agents:        fakeCatalog{agents: map[string]domain.AgentSpec{"coder": {ID: "coder", Name: "Coder"}}},
+		WorkflowStore: store,
+	}, Config{
+		WorkerID:              "restarted-worker",
+		WorkflowLeaseDuration: time.Minute,
+		MaxParallelAgents:     1,
+	})
 
 	result, err := restarted.RecoverWorkflow(context.Background(), domain.WorkflowRecoveryRequest{WorkflowID: run.WorkflowID})
 	if err != nil {
@@ -288,10 +330,10 @@ func TestWorkflowIntentSurvivesBeforePlanAttachment(t *testing.T) {
 	_, store, run := newDurableRuntimeService(t, durableRuntimePlan(), &fakeModelClient{inspect: func(domain.ModelRequest) {
 		t.Fatal("planner must not run while persisting workflow intent")
 	}}, &fakeToolExecutor{}, fakeCatalog{})
-	seed := durableRunSeed{
-		messages: cloneMessages(run.Messages), model: "intent-model", profile: "intent-profile", capabilities: []string{"repo-read"}, stream: true,
+	seed := domain.WorkflowInputArtifactPayload{
+		Messages: cloneMessages(run.Messages), Model: "intent-model", Profile: "intent-profile", EnabledCapabilities: []string{"repo-read"}, Stream: true,
 	}
-	intent, err := buildWorkflowIntentSnapshot(run, seed, time.Now())
+	intent, err := buildWorkflowIntentSnapshot(run, seed, false, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,11 +345,11 @@ func TestWorkflowIntentSurvivesBeforePlanAttachment(t *testing.T) {
 	if snapshot.Workflow.Status != domain.WorkflowStatusPending || len(snapshot.Workflow.GraphArtifactRefs) != 0 || len(snapshot.WorkUnits) != 0 {
 		t.Fatalf("intent must remain unplanned: %+v", snapshot.Workflow)
 	}
-	stored, err := durableRunSeedFromSnapshot(snapshot)
+	stored, err := workflowInputFromSnapshot(snapshot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.model != seed.model || stored.profile != seed.profile || len(stored.messages) != 1 || stored.messages[0].Content != run.Messages[0].Content || len(stored.capabilities) != 1 || !stored.stream {
+	if stored.Model != seed.Model || stored.Profile != seed.Profile || len(stored.Messages) != 1 || stored.Messages[0].Content != run.Messages[0].Content || len(stored.EnabledCapabilities) != 1 || !stored.Stream {
 		t.Fatalf("intent did not preserve recoverable input: %+v", stored)
 	}
 }
@@ -326,14 +368,23 @@ func TestRunTurnCommitsWorkflowIntentBeforePlannerExecution(t *testing.T) {
 		if !store.hasSnapshot || store.snapshot.Workflow.Status != domain.WorkflowStatusPending || len(store.snapshot.Workflow.GraphArtifactRefs) != 0 || len(store.snapshot.WorkUnits) != 0 {
 			t.Fatalf("planner ran before durable intent commit: %+v", store.snapshot)
 		}
-		if _, err := durableRunSeedFromSnapshot(store.snapshot); err != nil {
+		if _, err := workflowInputFromSnapshot(store.snapshot); err != nil {
 			t.Fatalf("planner ran without recoverable workflow input: %v", err)
 		}
 	}}
-	service := newTestService(model, &fakeToolExecutor{}, fakeCatalog{agents: map[string]domain.AgentSpec{
-		"planner": {ID: "planner", Mode: domain.AgentModeTool, ReadOnly: true, PreferredPhases: []domain.RunPhase{domain.RunPhasePlan}},
-		"coder":   {ID: "coder", Name: "Coder", TaskKinds: []domain.TaskKind{domain.TaskKindQuestion}, PreferredPhases: []domain.RunPhase{domain.RunPhaseExecute}},
-	}}, Config{WorkflowStore: store, WorkerID: "intent-worker", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 1})
+	service := newTestService(Dependencies{
+		Model: model,
+		Tools: &fakeToolExecutor{},
+		Agents: fakeCatalog{agents: map[string]domain.AgentSpec{
+			"planner": {ID: "planner", Mode: domain.AgentModeTool, ReadOnly: true, PreferredPhases: []domain.RunPhase{domain.RunPhasePlan}},
+			"coder":   {ID: "coder", Name: "Coder", TaskKinds: []domain.TaskKind{domain.TaskKindQuestion}, PreferredPhases: []domain.RunPhase{domain.RunPhaseExecute}},
+		}},
+		WorkflowStore: store,
+	}, Config{
+		WorkerID:              "intent-worker",
+		WorkflowLeaseDuration: time.Minute,
+		MaxParallelAgents:     1,
+	})
 
 	result, err := service.RunTurn(context.Background(), domain.TurnRequest{Messages: []domain.Message{{Role: domain.RoleUser, Content: "persist intent first"}}})
 	if err != nil || result.Message.Content != "planned after intent" {
@@ -343,8 +394,8 @@ func TestRunTurnCommitsWorkflowIntentBeforePlannerExecution(t *testing.T) {
 
 func TestRecoverWorkflowPlansIntentThenCompletes(t *testing.T) {
 	_, store, run := newDurableRuntimeService(t, durableRuntimePlan(), &fakeModelClient{}, &fakeToolExecutor{}, fakeCatalog{})
-	seed := durableRunSeed{messages: cloneMessages(run.Messages), model: "recovered-model", profile: "recovered-profile"}
-	intent, err := buildWorkflowIntentSnapshot(run, seed, time.Now())
+	seed := domain.WorkflowInputArtifactPayload{Messages: cloneMessages(run.Messages), Model: "recovered-model", Profile: "recovered-profile"}
+	intent, err := buildWorkflowIntentSnapshot(run, seed, false, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,10 +405,19 @@ func TestRecoverWorkflowPlansIntentThenCompletes(t *testing.T) {
 		"planner": {{Message: domain.Message{Role: domain.RoleAssistant, Content: `{"task_kind":"question","primary_agent_id":"coder","preparation_agent_ids":[]}`}}},
 		"coder":   {{Message: domain.Message{Role: domain.RoleAssistant, Content: "recovered complete"}}},
 	}}
-	restarted := newTestService(model, &fakeToolExecutor{}, fakeCatalog{agents: map[string]domain.AgentSpec{
-		"planner": {ID: "planner", Mode: domain.AgentModeTool, ReadOnly: true, PreferredPhases: []domain.RunPhase{domain.RunPhasePlan}},
-		"coder":   {ID: "coder", Name: "Coder", TaskKinds: []domain.TaskKind{domain.TaskKindQuestion}, PreferredPhases: []domain.RunPhase{domain.RunPhaseExecute}},
-	}}, Config{WorkflowStore: store, WorkerID: "restarted-worker", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 1})
+	restarted := newTestService(Dependencies{
+		Model: model,
+		Tools: &fakeToolExecutor{},
+		Agents: fakeCatalog{agents: map[string]domain.AgentSpec{
+			"planner": {ID: "planner", Mode: domain.AgentModeTool, ReadOnly: true, PreferredPhases: []domain.RunPhase{domain.RunPhasePlan}},
+			"coder":   {ID: "coder", Name: "Coder", TaskKinds: []domain.TaskKind{domain.TaskKindQuestion}, PreferredPhases: []domain.RunPhase{domain.RunPhaseExecute}},
+		}},
+		WorkflowStore: store,
+	}, Config{
+		WorkerID:              "restarted-worker",
+		WorkflowLeaseDuration: time.Minute,
+		MaxParallelAgents:     1,
+	})
 
 	result, err := restarted.RecoverWorkflow(context.Background(), domain.WorkflowRecoveryRequest{WorkflowID: run.WorkflowID})
 	if err != nil {
@@ -371,7 +431,7 @@ func TestRecoverWorkflowPlansIntentThenCompletes(t *testing.T) {
 
 func TestAttachWorkflowPlanConvergesOnRetryAndDuplicate(t *testing.T) {
 	service, store, run := newDurableRuntimeService(t, durableRuntimePlan(), &fakeModelClient{}, &fakeToolExecutor{}, fakeCatalog{})
-	intent, err := buildWorkflowIntentSnapshot(run, durableRunSeed{messages: cloneMessages(run.Messages)}, time.Now())
+	intent, err := buildWorkflowIntentSnapshot(run, domain.WorkflowInputArtifactPayload{Messages: cloneMessages(run.Messages)}, false, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +463,7 @@ func TestDurableRuntimeRunsIndependentPreparationInParallel(t *testing.T) {
 		"research-a": {ID: "research-a", Name: "Research A"}, "research-b": {ID: "research-b", Name: "Research B"}, "coder": {ID: "coder", Name: "Coder"},
 	}})
 
-	_, _, err := service.runWorkGraph(context.Background(), run, plan, domain.TurnRequest{})
+	_, _, err := executePlannedTestWorkflow(t, service, run)
 	if err != nil {
 		t.Fatalf("runWorkGraph() error = %v", err)
 	}
@@ -434,7 +494,7 @@ func TestDurableRuntimePersistsToolActionWithUnitLease(t *testing.T) {
 	}}
 	service, store, run := newDurableRuntimeService(t, plan, model, tools, catalog)
 
-	_, _, err := service.runWorkGraph(context.Background(), run, plan, domain.TurnRequest{})
+	_, _, err := executePlannedTestWorkflow(t, service, run)
 	if err != nil {
 		t.Fatalf("runWorkGraph() error = %v", err)
 	}
@@ -457,7 +517,7 @@ func TestDurableRuntimeFailureBlocksDescendants(t *testing.T) {
 	plan.Verify = []domain.PlannedAgentAssignment{{AgentID: "verifier", Reason: "verify"}}
 	service, store, run := newDurableRuntimeService(t, plan, &fakeModelClient{}, &fakeToolExecutor{}, fakeCatalog{})
 
-	_, _, err := service.runWorkGraph(context.Background(), run, plan, domain.TurnRequest{})
+	_, _, err := executePlannedTestWorkflow(t, service, run)
 	if err == nil {
 		t.Fatal("runWorkGraph() error = nil, want durable workflow failure")
 	}
@@ -488,7 +548,7 @@ func TestDurableRuntimeMapsRecoveryAttemptsAndSettlesFinalArtifact(t *testing.T)
 		"coder": {ID: "coder", Name: "Coder"}, "verifier": {ID: "verifier", Name: "Verifier"}, "manager": {ID: "manager", Name: "Manager"},
 	}})
 
-	result, _, err := service.runWorkGraph(context.Background(), run, plan, domain.TurnRequest{})
+	result, _, err := executePlannedTestWorkflow(t, service, run)
 	if err != nil {
 		t.Fatalf("runWorkGraph() error = %v", err)
 	}
@@ -517,7 +577,7 @@ func TestCompleteRunDoesNotCreateProjectionOnlyFinalArtifact(t *testing.T) {
 		"coder": {ID: "coder", Name: "Coder"}, "manager": {ID: "manager", Name: "Manager"},
 	}})
 
-	result, _, err := service.runWorkGraph(context.Background(), run, plan, domain.TurnRequest{})
+	result, _, err := executePlannedTestWorkflow(t, service, run)
 	if err != nil {
 		t.Fatalf("runWorkGraph() error = %v", err)
 	}
@@ -537,10 +597,10 @@ func TestCompleteRunReportsProjectionFailureWithoutOverridingDurableSuccess(t *t
 		"coder": {{Message: domain.Message{Role: domain.RoleAssistant, Content: "durable answer"}}},
 	}}, &fakeToolExecutor{}, fakeCatalog{agents: map[string]domain.AgentSpec{"coder": {ID: "coder", Name: "Coder"}}})
 	trace := &fakeTraceSink{}
-	service.config.RunStore = &failingRunStore{failAt: 1}
-	service.config.TraceSink = trace
+	service.runs = &failingRunStore{failAt: 1}
+	service.trace = trace
 
-	result, _, err := service.runWorkGraph(context.Background(), run, plan, domain.TurnRequest{})
+	result, _, err := executePlannedTestWorkflow(t, service, run)
 	if err != nil {
 		t.Fatalf("runWorkGraph() error = %v", err)
 	}
@@ -588,7 +648,7 @@ func TestDurableRuntimeMergesParallelVerificationBeforeRecovery(t *testing.T) {
 		"coder": {ID: "coder", Name: "Coder"}, "verifier-a": {ID: "verifier-a", Name: "Verifier A"}, "verifier-b": {ID: "verifier-b", Name: "Verifier B"},
 	}})
 
-	result, _, err := service.runWorkGraph(context.Background(), run, plan, domain.TurnRequest{})
+	result, _, err := executePlannedTestWorkflow(t, service, run)
 	if err != nil {
 		t.Fatalf("runWorkGraph() error = %v", err)
 	}
@@ -610,7 +670,11 @@ func newDurableRuntimeService(t *testing.T, plan *domain.ExecutionPlan, model do
 	run.WorkUnits = workUnitsFromExecutionPlan(run, plan)
 	run.Artifacts = append(run.Artifacts, newExecutionPlanArtifact(run, domain.RunPhasePlan, "planner", plan))
 	store := &coordinatorWorkflowStore{}
-	service := newTestService(model, tools, catalog, Config{WorkflowStore: store, WorkerID: "durable-test-worker", WorkflowLeaseDuration: time.Minute, MaxParallelAgents: 4})
+	service := newTestService(Dependencies{Model: model, Tools: tools, Agents: catalog, WorkflowStore: store}, Config{
+		WorkerID:              "durable-test-worker",
+		WorkflowLeaseDuration: time.Minute,
+		MaxParallelAgents:     4,
+	})
 	return service, store, run
 }
 
@@ -673,4 +737,126 @@ func (c *lockedSequenceModelClient) Generate(_ context.Context, request domain.M
 	}
 	c.indexes[request.Agent.ID] = index + 1
 	return items[index], nil
+}
+
+func TestIndependentServicesCreateSeparateTurnsInOneWorkspace(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	start := func(answer string) *Service {
+		t.Helper()
+		store, err := state.NewFileStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		model := &fakeModelClient{responses: map[string][]domain.ModelResponse{
+			"manager": {{Message: domain.Message{Role: domain.RoleAssistant, Content: answer}}},
+		}}
+		return newTestService(Dependencies{
+			Model: model,
+			Tools: &fakeToolExecutor{},
+			Agents: fakeCatalog{agents: map[string]domain.AgentSpec{
+				"manager": {ID: "manager"},
+			}},
+			WorkflowStore:     store,
+			RunStore:          store,
+			ConversationStore: store,
+		}, Config{DisablePhaseHarness: true})
+	}
+	request := func(prompt string) domain.TurnRequest {
+		return domain.TurnRequest{Messages: []domain.Message{{Role: domain.RoleUser, Content: prompt}}}
+	}
+	first, err := start("first answer").RunTurn(ctx, request("first question"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := start("second answer").RunTurn(ctx, request("second question"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Message.Content != "second answer" || second.Run.WorkflowID == first.Run.WorkflowID || second.Run.ConversationID == first.Run.ConversationID {
+		t.Fatalf("second invocation reused the first turn: first=%s second=%s answer=%q", first.Run.WorkflowID, second.Run.WorkflowID, second.Message.Content)
+	}
+	continued, err := start("continued answer").ContinueConversation(ctx, domain.ConversationTurnRequest{
+		ConversationID: first.Run.ConversationID, TurnRequest: request("follow up"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if continued.Message.Content != "continued answer" || continued.Run.ConversationID != first.Run.ConversationID || continued.Run.WorkflowID == first.Run.WorkflowID || continued.Run.WorkflowID == second.Run.WorkflowID {
+		t.Fatalf("continuation identity or result was lost: %+v", continued)
+	}
+	for _, turn := range []domain.TurnResult{first, second, continued} {
+		got, err := start("unused").RecoverWorkflow(ctx, domain.WorkflowRecoveryRequest{WorkflowID: turn.Run.WorkflowID})
+		if err != nil || got.Message.Content != turn.Message.Content {
+			t.Fatalf("recover %s: got %q, error %v", turn.Run.WorkflowID, got.Message.Content, err)
+		}
+	}
+}
+
+type intentOnlyStore struct {
+	domain.DurableWorkflowStore
+}
+
+func (s intentOnlyStore) CommitWorkflowSnapshot(ctx context.Context, revision int64, snapshot domain.WorkflowSnapshot) error {
+	if revision != 0 {
+		return errors.New("interrupted before attaching the plan")
+	}
+	return s.DurableWorkflowStore.CommitWorkflowSnapshot(ctx, revision, snapshot)
+}
+
+func TestRecoverIntentPreservesPlanningRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+		prompt   string
+		source   string
+	}{
+		{"harness disabled", true, "inspect README.md", "disabled_harness"},
+		{"planner enabled", false, "hello", "fallback"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &coordinatorWorkflowStore{}
+			manager := fakeCatalog{agents: map[string]domain.AgentSpec{"manager": {ID: "manager"}}}
+			service := newTestService(Dependencies{
+				Model:         &fakeModelClient{},
+				Tools:         &fakeToolExecutor{},
+				Agents:        manager,
+				WorkflowStore: intentOnlyStore{store},
+			}, Config{DisablePhaseHarness: tc.disabled})
+			_, err := service.RunTurn(context.Background(), domain.TurnRequest{Messages: []domain.Message{{Role: domain.RoleUser, Content: tc.prompt}}})
+			if err == nil || !workflowIntentOnly(store.snapshot) {
+				t.Fatalf("expected recoverable intent, got error %v and workflow %+v", err, store.snapshot.Workflow)
+			}
+			model := &fakeModelClient{responses: map[string][]domain.ModelResponse{
+				"manager": {{Message: domain.Message{Role: domain.RoleAssistant, Content: "done"}}},
+			}}
+			restarted := newTestService(Dependencies{
+				Model:         model,
+				Tools:         &fakeToolExecutor{},
+				Agents:        manager,
+				WorkflowStore: store,
+			}, Config{DisablePhaseHarness: !tc.disabled})
+			result, err := restarted.RecoverWorkflow(context.Background(), domain.WorkflowRecoveryRequest{WorkflowID: store.snapshot.Workflow.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Run.ExecutionPlan.Source != tc.source {
+				t.Fatalf("recovered plan source = %q, want %q", result.Run.ExecutionPlan.Source, tc.source)
+			}
+		})
+	}
+}
+
+func executePlannedTestWorkflow(t *testing.T, service *Service, run *domain.RunState) (domain.AgentResult, []domain.ExecutionEvent, error) {
+	t.Helper()
+	ctx := context.Background()
+	intent, err := service.createWorkflowIntent(ctx, run, domain.TurnRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planned, err := service.attachWorkflowPlan(ctx, intent, run, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service.runDurableWorkGraph(ctx, run, planned)
 }

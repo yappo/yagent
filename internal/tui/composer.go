@@ -133,21 +133,14 @@ func submitPrompt(m model, input string) (tea.Model, tea.Cmd) {
 	send := func() tea.Msg {
 		var result domain.TurnResult
 		var err error
+		request := domain.TurnRequest{Messages: m.messages, Model: m.modelOverride, Profile: m.selectedProfile, Stream: m.streaming}
 		if m.conversationID != "" {
-			result, err = m.runner.ContinueConversation(context.Background(), domain.ConversationTurnRequest{
-				ConversationID: m.conversationID,
-				Messages:       []domain.Message{{Role: domain.RoleUser, Content: normalized}},
-				Model:          m.modelOverride,
-				Profile:        m.selectedProfile,
-				Stream:         m.streaming,
+			request.Messages = []domain.Message{{Role: domain.RoleUser, Content: normalized}}
+			result, err = m.session.Runner.ContinueConversation(context.Background(), domain.ConversationTurnRequest{
+				ConversationID: m.conversationID, TurnRequest: request,
 			})
 		} else {
-			result, err = m.runner.RunTurn(context.Background(), domain.TurnRequest{
-				Messages: m.messages,
-				Model:    m.modelOverride,
-				Profile:  m.selectedProfile,
-				Stream:   m.streaming,
-			})
+			result, err = m.session.Runner.RunTurn(context.Background(), request)
 		}
 		return chatMessage{content: result.Message.Content, run: result.Run, err: err}
 	}

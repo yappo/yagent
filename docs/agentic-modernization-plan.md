@@ -6,6 +6,8 @@
 
 durable workflow、transactional state root、recovery、security eval、measured routing の次段設計は [Durable Agent Runtime Design](./durable-agent-runtime-design.md) に分離した。
 
+MacBook Air M4・32 GB における単独実行、検証と回答の証拠、実機での測定は [Qwen のローカル実行設計](qwen-m4-runtime.md) に記録する。
+
 ## Primary Sources Checked
 
 - Anthropic, "Building effective agents" (2024-12-19): simple, composable patterns, orchestrator-workers, evaluator-optimizer, sandboxed testing, transparent planning, ACI/tool documentation.

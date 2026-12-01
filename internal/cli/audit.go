@@ -1,18 +1,17 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"yagent/internal/app"
 	"yagent/internal/config"
 	"yagent/internal/domain"
-	"yagent/internal/infra/state"
 	"yagent/internal/usecase/llmcheck"
 )
 
@@ -220,7 +219,12 @@ func newAuditExecutionsCommand(configPath *string) *cobra.Command {
 	return command
 }
 
-func openAuditStore(configPath string) (*state.FileStore, error) {
+type auditStore interface {
+	auditSearchStore
+	SaveScratch(context.Context, domain.ScratchRecord) error
+}
+
+func openAuditStore(configPath string) (auditStore, error) {
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		return nil, err
@@ -228,15 +232,7 @@ func openAuditStore(configPath string) (*state.FileStore, error) {
 	if !cfg.Memory.Enabled {
 		return nil, fmt.Errorf("memory.enabled=false のため audit state を利用できません")
 	}
-	stateDir := cfg.Memory.StateDir
-	if !filepath.IsAbs(stateDir) {
-		pwd, err := os.Getwd()
-		if err != nil {
-			return nil, err
-		}
-		stateDir = filepath.Join(pwd, stateDir)
-	}
-	return state.NewFileStore(stateDir)
+	return app.OpenStateStore(cfg.Memory, "")
 }
 
 func permissionRecordsFromScratch(items []domain.ScratchRecord, runID string) []domain.PermissionDecisionRecord {

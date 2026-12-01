@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -14,24 +14,29 @@ import (
 	"yagent/internal/domain"
 )
 
+type Dependencies struct {
+	Model             domain.ModelClient
+	Tools             domain.ToolExecutor
+	Agents            domain.AgentCatalog
+	Approver          domain.Approver
+	ContextEngine     domain.ContextEngine
+	RunStore          domain.RunStateStore
+	MemoryStore       domain.RepoMemoryStore
+	RuntimeStore      domain.RuntimeStateStore
+	ConversationStore domain.ConversationStore
+	TraceSink         domain.TraceSink
+	WorkflowStore     domain.DurableWorkflowStore
+}
+
 type Config struct {
+	SingleWorker            bool
 	MaxParallelAgents       int
 	MaxHandoffDepth         int
 	MaxVerificationAttempts int
 	DefaultTimeout          time.Duration
 	DefaultModel            string
 	DisablePhaseHarness     bool
-	ForcePlanner            bool
-	ForceResearcher         bool
 	ContinuationPolicy      string
-	TraceSink               domain.TraceSink
-	Approver                domain.Approver
-	ContextEngine           domain.ContextEngine
-	RunStore                domain.RunStateStore
-	MemoryStore             domain.RepoMemoryStore
-	RuntimeStore            domain.RuntimeStateStore
-	ConversationStore       domain.ConversationStore
-	WorkflowStore           domain.DurableWorkflowStore
 	WorkerID                string
 	WorkflowLeaseDuration   time.Duration
 }
@@ -40,21 +45,27 @@ type Service struct {
 	model         domain.ModelClient
 	tools         domain.ToolExecutor
 	catalog       domain.AgentCatalog
+	approver      domain.Approver
+	contextEngine domain.ContextEngine
+	runs          domain.RunStateStore
+	memory        domain.RepoMemoryStore
+	runtime       domain.RuntimeStateStore
+	conversations domain.ConversationStore
+	trace         domain.TraceSink
+	workflows     workflowCoordinator
 	config        Config
 	observer      domain.ToolObserver
-	runCounter    atomic.Uint64
 	mu            sync.Mutex
 	runtimeMu     sync.Mutex
-	workflowMu    sync.Mutex
-	workflowLocks map[domain.WorkflowID]*workflowLockEntry
 	listeners     map[chan domain.ExecutionEvent]struct{}
 }
 
 type agentSessionState struct {
+	offered             map[string]domain.ToolDefinition
 	enabledCapabilities map[string]bool
 }
 
-func New(model domain.ModelClient, tools domain.ToolExecutor, catalog domain.AgentCatalog, config Config) *Service {
+func New(deps Dependencies, config Config) *Service {
 	if config.MaxParallelAgents < 1 {
 		config.MaxParallelAgents = 1
 	}
@@ -76,13 +87,26 @@ func New(model domain.ModelClient, tools domain.ToolExecutor, catalog domain.Age
 	if config.WorkflowLeaseDuration <= 0 {
 		config.WorkflowLeaseDuration = 5 * time.Minute
 	}
+	if deps.ConversationStore == nil {
+		deps.ConversationStore, _ = deps.RuntimeStore.(domain.ConversationStore)
+	}
+	if deps.ConversationStore == nil {
+		deps.ConversationStore, _ = deps.RunStore.(domain.ConversationStore)
+	}
 	return &Service{
-		model:         model,
-		tools:         tools,
-		catalog:       catalog,
+		model:         deps.Model,
+		tools:         deps.Tools,
+		catalog:       deps.Agents,
+		approver:      deps.Approver,
+		contextEngine: deps.ContextEngine,
+		runs:          deps.RunStore,
+		memory:        deps.MemoryStore,
+		runtime:       deps.RuntimeStore,
+		conversations: deps.ConversationStore,
+		trace:         deps.TraceSink,
+		workflows:     newWorkflowCoordinator(deps.WorkflowStore),
 		config:        config,
 		listeners:     map[chan domain.ExecutionEvent]struct{}{},
-		workflowLocks: map[domain.WorkflowID]*workflowLockEntry{},
 	}
 }
 
@@ -105,175 +129,9 @@ func (s *Service) SubscribeEvents() (<-chan domain.ExecutionEvent, func()) {
 }
 
 func (s *Service) SetObserver(observer domain.ToolObserver) {
+	s.mu.Lock()
 	s.observer = observer
-}
-
-func (s *Service) RunTurn(ctx context.Context, request domain.TurnRequest) (turnResult domain.TurnResult, turnErr error) {
-	if s.config.WorkflowStore == nil {
-		return domain.TurnResult{}, fmt.Errorf("run turn requires a durable workflow store")
-	}
-	return s.runNewWorkflowTurn(ctx, request, request, s.newRunState(request))
-}
-
-func (s *Service) ContinueConversation(ctx context.Context, request domain.ConversationTurnRequest) (domain.TurnResult, error) {
-	if s.config.WorkflowStore == nil {
-		return domain.TurnResult{}, fmt.Errorf("conversation continuation requires a durable workflow store")
-	}
-	if request.ConversationID == "" {
-		return domain.TurnResult{}, fmt.Errorf("conversation id is required")
-	}
-	if len(request.Messages) == 0 || strings.TrimSpace(latestUserMessage(request.Messages)) == "" {
-		return domain.TurnResult{}, fmt.Errorf("conversation continuation requires a new user message")
-	}
-	history, profile, err := s.loadConversationHistory(ctx, request.ConversationID)
-	if err != nil {
-		return domain.TurnResult{}, err
-	}
-	executionRequest := domain.TurnRequest{
-		Messages: append(history, normalizeConversationMessages(request.Messages)...), Provenance: request.Provenance,
-		Model: request.Model, Profile: fallbackString(request.Profile, profile), Stream: request.Stream,
-	}
-	recordRequest := domain.TurnRequest{Messages: request.Messages, Provenance: request.Provenance, Model: request.Model, Profile: executionRequest.Profile, Stream: request.Stream}
-	run := s.newRunState(executionRequest)
-	run.ConversationID = request.ConversationID
-	run.UserGoal = latestUserMessage(request.Messages)
-	return s.runNewWorkflowTurn(ctx, executionRequest, recordRequest, run)
-}
-
-func (s *Service) RecoverWorkflow(ctx context.Context, request domain.WorkflowRecoveryRequest) (domain.TurnResult, error) {
-	if s.config.WorkflowStore == nil {
-		return domain.TurnResult{}, fmt.Errorf("workflow recovery requires a durable workflow store")
-	}
-	if request.WorkflowID == "" {
-		return domain.TurnResult{}, fmt.Errorf("workflow id is required")
-	}
-	run := &domain.RunState{WorkflowID: request.WorkflowID}
-	final, events, err := s.runDurableWorkGraph(ctx, run, nil, domain.TurnRequest{})
-	if err != nil {
-		return domain.TurnResult{Events: events, Run: run}, err
-	}
-	if err := s.completeRun(ctx, run, final.Message); err != nil {
-		return domain.TurnResult{Events: events, Run: run}, err
-	}
-	return domain.TurnResult{Message: final.Message, Events: events, Run: run}, nil
-}
-
-func (s *Service) runNewWorkflowTurn(ctx context.Context, request domain.TurnRequest, recordRequest domain.TurnRequest, run *domain.RunState) (turnResult domain.TurnResult, turnErr error) {
-	if err := validateProvenance(request.Provenance); err != nil {
-		return domain.TurnResult{}, err
-	}
-	startedAt := time.Now()
-	var output domain.Message
-	var allEvents []domain.ExecutionEvent
-	if err := s.recordConversationTurn(ctx, run, recordRequest, output, nil, nil, startedAt); err != nil {
-		return domain.TurnResult{}, fmt.Errorf("conversation turn intent could not be saved: %w", err)
-	}
-	defer func() {
-		if output.Role == "" {
-			output = turnResult.Message
-		}
-		if err := s.recordConversationTurn(ctx, run, recordRequest, output, allEvents, turnErr, startedAt); err != nil {
-			s.reportProjectionDegradation(run, "conversation turn", err)
-		}
-	}()
-	if err := s.checkpointRun(ctx, run, "turn-start"); err != nil {
-		return domain.TurnResult{}, err
-	}
-
-	prompt := strings.TrimSpace(run.UserGoal)
-	if prompt == "" {
-		prompt = strings.TrimSpace(latestUserMessage(request.Messages))
-	}
-	inventory := s.buildAgentInventory()
-	run.Artifacts = append(run.Artifacts, newInventoryArtifact(run, domain.RunPhaseIntake, "planner", inventory))
-	if err := s.checkpointRun(ctx, run, "agent-inventory"); err != nil {
-		return domain.TurnResult{}, err
-	}
-	if _, err := s.ensureWorkflowIntent(ctx, run, request); err != nil {
-		return domain.TurnResult{}, err
-	}
-
-	if s.config.DisablePhaseHarness {
-		run.ExecutionPlan = disabledHarnessExecutionPlan(prompt)
-		run.Plan = planNodesFromExecutionPlan(run.ExecutionPlan)
-		run.WorkUnits = workUnitsFromExecutionPlan(run, run.ExecutionPlan)
-		run.Artifacts = append(run.Artifacts, newExecutionPlanArtifact(run, domain.RunPhaseIntake, "manager", run.ExecutionPlan))
-		run.Checkpoints = append(run.Checkpoints, checkpoint(run, domain.RunPhaseIntake, run.ExecutionPlan.Summary))
-		s.ensureRepoMapArtifact(ctx, run, domain.RunPhaseIntake, "manager")
-		result, events, err := s.runWorkGraph(ctx, run, run.ExecutionPlan, request)
-		allEvents = append(allEvents, events...)
-		if err != nil {
-			return domain.TurnResult{}, s.failRun(ctx, run, err)
-		}
-		if err := s.completeRun(ctx, run, result.Message); err != nil {
-			return domain.TurnResult{}, err
-		}
-		output = result.Message
-		turnResult = domain.TurnResult{Message: result.Message, Events: allEvents, Run: run}
-		return turnResult, nil
-	}
-	if shouldBypassPlanner(prompt) {
-		run.ExecutionPlan = directConversationPlan(prompt)
-		run.Plan = planNodesFromExecutionPlan(run.ExecutionPlan)
-		run.WorkUnits = workUnitsFromExecutionPlan(run, run.ExecutionPlan)
-		run.Artifacts = append(run.Artifacts, newExecutionPlanArtifact(run, domain.RunPhaseIntake, "manager", run.ExecutionPlan))
-		run.Checkpoints = append(run.Checkpoints, checkpoint(run, domain.RunPhaseIntake, run.ExecutionPlan.Summary))
-		s.ensureRepoMapArtifact(ctx, run, domain.RunPhaseIntake, "manager")
-		final, events, err := s.runWorkGraph(ctx, run, run.ExecutionPlan, request)
-		allEvents = append(allEvents, events...)
-		if err != nil {
-			return domain.TurnResult{}, s.failRun(ctx, run, err)
-		}
-		if err := s.completeRun(ctx, run, final.Message); err != nil {
-			return domain.TurnResult{}, err
-		}
-		output = final.Message
-		turnResult = domain.TurnResult{Message: final.Message, Events: allEvents, Run: run}
-		return turnResult, nil
-	}
-
-	executionPlan, planEvents, err := s.runPlanPhase(ctx, run, request, inventory)
-	allEvents = append(allEvents, planEvents...)
-	if err != nil {
-		return domain.TurnResult{}, s.failRun(ctx, run, err)
-	}
-
-	s.ensureRepoMapArtifact(ctx, run, domain.RunPhasePlan, fallbackString(planAgentID(executionPlan), "planner"))
-	final, graphEvents, err := s.runWorkGraph(ctx, run, executionPlan, request)
-	allEvents = append(allEvents, graphEvents...)
-	if err != nil {
-		return domain.TurnResult{}, s.failRun(ctx, run, err)
-	}
-
-	if err := s.completeRun(ctx, run, final.Message); err != nil {
-		return domain.TurnResult{}, err
-	}
-	output = final.Message
-	turnResult = domain.TurnResult{Message: final.Message, Events: allEvents, Run: run}
-	return turnResult, nil
-}
-
-func (s *Service) completeRun(ctx context.Context, run *domain.RunState, message domain.Message) error {
-	if s.config.WorkflowStore == nil || run == nil || run.WorkflowID == "" {
-		return fmt.Errorf("durable workflow state is required for completion")
-	}
-	snapshot, err := s.config.WorkflowStore.LoadWorkflowSnapshot(ctx, run.WorkflowID)
-	if err != nil {
-		return fmt.Errorf("completed workflow %q could not be loaded: %w", run.WorkflowID, err)
-	}
-	final := durableFinalResult(snapshot)
-	if !durableWorkflowTerminal(snapshot) || final.Message.Content == "" || final.Message.Content != message.Content {
-		return fmt.Errorf("workflow %q is not durably settled with the returned final response", run.WorkflowID)
-	}
-	run.Status = projectedRunStatus(snapshot.Workflow.Status)
-	run.WorkflowRevision = snapshot.Workflow.Revision
-	run.Messages = evidenceMessages(run.Messages, "Final response from the runtime:\n"+message.Content)
-	run.Checkpoints = append(run.Checkpoints, checkpoint(run, run.CurrentPhase, message.Content))
-	_ = s.rememberRun(ctx, run)
-	if err := s.checkpointRun(ctx, run, "turn-complete"); err != nil {
-		s.reportProjectionDegradation(run, "run", err)
-	}
-	return nil
+	s.mu.Unlock()
 }
 
 func (s *Service) withManagerDelegationBias(manager domain.AgentSpec, messages []domain.Message) domain.AgentSpec {
@@ -336,17 +194,65 @@ func (s *Service) runAgent(ctx context.Context, invocation domain.AgentInvocatio
 		maxToolCalls = 8
 	}
 	toolCalls := 0
+	// LM Studio's GGUF backend cannot combine the tool and response grammars.
+	// A local verifier gathers evidence first, then returns a tool-free verdict.
+	splitVerdict := invocation.Agent.WorkflowManaged && invocation.Phase == domain.RunPhaseVerify && invocation.ResponseFormat != nil
+	toolsClosed := false
+	retryEmpty := false
+	attemptedEffect := false
+	pendingSources := maps.Clone(invocation.SourceChecks)
+
+	promptContext := invocation.Context
+	if invocation.Agent.WorkflowManaged {
+		// The native tool list is authoritative for each request. Legacy
+		// delegation and capability hints can contradict the phase's role.
+		promptContext.ToolState = domain.ToolState{}
+		promptContext.AvailableToolNames = nil
+		if invocation.Phase == domain.RunPhaseVerify || invocation.Phase == domain.RunPhaseFinalize {
+			// These roles receive the relevant workflow evidence in messages.
+			promptContext = domain.RunContext{
+				CurrentPhase: invocation.Phase, UserGoal: promptContext.UserGoal,
+				TaskBrief: promptContext.TaskBrief, ExpectedOutput: promptContext.ExpectedOutput,
+				ScopedConstraints: promptContext.ScopedConstraints,
+			}
+		}
+	}
 
 	for {
-		for turn := 0; turn < maxTurns; turn++ {
+		for turn := 0; turn < maxTurns || toolsClosed; turn++ {
 			allTools := []domain.ToolDefinition(nil)
-			if invocation.Phase != domain.RunPhasePlan && invocation.Phase != domain.RunPhaseFinalize && toolCalls < maxToolCalls {
-				allTools = append(s.tools.Definitions(invocation.Agent), s.agentToolDefinitions(invocation.Agent)...)
+			if !toolsClosed && invocation.Phase != domain.RunPhasePlan && invocation.Phase != domain.RunPhaseFinalize && toolCalls < maxToolCalls {
+				allTools = s.toolDefinitionsForAgent(invocation.Agent)
 			}
 			tools := visibleTools(invocation.Agent, allTools, session)
-			instructions := buildInvocationInstructions(invocation.Agent.Instruction, invocation.Context)
+			if len(pendingSources) > 0 {
+				tools = toolsForSources(tools, pendingSources)
+			}
+			gathering := splitVerdict && len(tools) > 0
+			requestContext := promptContext
+			if gathering {
+				requestContext.ExpectedOutput = nil
+			}
+			instructions := buildInvocationInstructions(invocation.Agent.Instruction, requestContext)
+			if invocation.Agent.WorkflowManaged {
+				session.offered = definitionMap(tools)
+				if len(tools) > 0 {
+					instructions += fmt.Sprintf("\nWork directly with the offered tools. The workflow schedules other roles. You have %d tool calls left in this phase.", maxToolCalls-toolCalls)
+					if invocation.Agent.ObserveOnly {
+						instructions += "\nUse fs_read for files and fs_list for directories. Use exact paths named by the user or discovered with a listing or search. Once representative sources answer the question, summarize them."
+					}
+				}
+			}
 			if maxToolCalls > 0 && toolCalls >= maxToolCalls {
 				instructions += "\n\nTool-call budget is exhausted. Do not request tools. Synthesize a concise answer from observed runtime evidence only, and explicitly state any remaining uncertainty."
+			}
+			if retryEmpty {
+				instructions += "\nYour last response had no answer or native tool call. Continue from the observed results and return an answer or a native tool call."
+			}
+			responseFormat := invocation.ResponseFormat
+			if gathering {
+				responseFormat = nil
+				instructions += "\nGather verification evidence with the available tools now. Finish this step when you have the result of the applicable checks."
 			}
 			llmCtx, cancel := context.WithTimeout(ctx, s.timeoutFor(invocation.Agent))
 			response, err := s.model.Generate(llmCtx, domain.ModelRequest{
@@ -361,7 +267,8 @@ func (s *Service) runAgent(ctx context.Context, invocation domain.AgentInvocatio
 				Stream:         invocation.Stream,
 				StreamHandler:  s.modelStreamHandler(invocation, countContextItems(messages, invocation.Context)),
 				Tools:          tools,
-				ResponseFormat: invocation.ResponseFormat,
+				RequireTool:    invocation.RequireObservation && (toolCalls == 0 || len(pendingSources) > 0) && len(tools) > 0,
+				ResponseFormat: responseFormat,
 			})
 			cancel()
 			if err != nil {
@@ -386,7 +293,24 @@ func (s *Service) runAgent(ctx context.Context, invocation domain.AgentInvocatio
 				return domain.AgentResult{Status: "failed", Events: events}, err
 			}
 
+			if len(response.Message.ToolCalls) == 0 && invocation.Agent.WorkflowManaged && strings.TrimSpace(response.Message.Content) == "" {
+				if retryEmpty {
+					err := fmt.Errorf("モデル %s が本文とツール呼び出しを二度とも返しませんでした", s.modelName(invocation))
+					return domain.AgentResult{Events: events}, err
+				}
+				retryEmpty = true
+				if attemptedEffect {
+					toolsClosed = true
+				}
+				continue
+			}
+			retryEmpty = false
 			if len(response.Message.ToolCalls) == 0 {
+				if gathering {
+					toolsClosed = true
+					messages = evidenceMessages(messages, "Verification observations:\n"+response.Message.Content)
+					continue
+				}
 				response.Message.AgentID = invocation.Agent.ID
 				events = append(events, s.newEvent(invocation.RunID, invocation.ParentRunID, invocation.Agent.ID, "agent_completed", invocation.Phase, invocation.Attempt, "done", response.Message.Content, "", nil, countContextItems(messages, invocation.Context)))
 				return domain.AgentResult{
@@ -407,16 +331,25 @@ func (s *Service) runAgent(ctx context.Context, invocation domain.AgentInvocatio
 				}
 			}
 			messages = append(messages, assistantMessage)
-			if maxToolCalls > 0 && toolCalls+len(assistantMessage.ToolCalls) > maxToolCalls {
-				toolCalls = maxToolCalls
-				for _, call := range assistantMessage.ToolCalls {
-					messages = append(messages, toolMessage(call, "エラー: tool-call budget exceeded; this call was not executed"))
+			calls := assistantMessage.ToolCalls
+			var skipped []domain.ToolCall
+			if maxToolCalls > 0 && toolCalls+len(calls) > maxToolCalls {
+				allowed := 0
+				if invocation.Agent.WorkflowManaged && invocation.Agent.ObserveOnly {
+					allowed = maxToolCalls - toolCalls
 				}
-				events = append(events, s.newEvent(invocation.RunID, invocation.ParentRunID, invocation.Agent.ID, "tool_budget_exhausted", invocation.Phase, invocation.Attempt, "warning", fmt.Sprintf("tool-call budget %d exhausted; skipped %d requested calls", maxToolCalls, len(assistantMessage.ToolCalls)), "", map[string]any{"max_tool_calls": maxToolCalls, "executed_tool_calls": toolCalls}, countContextItems(messages, invocation.Context)))
-				continue
+				calls, skipped = calls[:allowed], calls[allowed:]
 			}
 
-			results, direct, childEvents, err := s.executeCalls(ctx, invocation, assistantMessage.ToolCalls, depth, session)
+			if invocation.Agent.WorkflowManaged {
+				for _, call := range calls {
+					def, ok := session.offered[call.Name]
+					if ok && effectiveSemantics(def).SideEffectClass != domain.SideEffectNone {
+						attemptedEffect = true
+					}
+				}
+			}
+			results, direct, childEvents, err := s.executeCalls(ctx, invocation, calls, depth, session)
 			events = append(events, childEvents...)
 			if err != nil {
 				events = append(events, s.newEvent(invocation.RunID, invocation.ParentRunID, invocation.Agent.ID, "agent_failed", invocation.Phase, invocation.Attempt, "failed", err.Error(), "", nil, countContextItems(messages, invocation.Context)))
@@ -426,8 +359,21 @@ func (s *Service) runAgent(ctx context.Context, invocation domain.AgentInvocatio
 				direct.Events = append(events, direct.Events...)
 				return *direct, nil
 			}
-			toolCalls += len(assistantMessage.ToolCalls)
+			for _, call := range calls {
+				markSourceAttempted(pendingSources, call)
+			}
+			toolCalls += len(calls)
 			messages = append(messages, results...)
+			if len(skipped) > 0 {
+				for _, call := range skipped {
+					messages = append(messages, toolMessage(call, "エラー: tool-call budget exceeded; this call was not executed"))
+				}
+				events = append(events, s.newEvent(invocation.RunID, invocation.ParentRunID, invocation.Agent.ID, "tool_budget_exhausted", invocation.Phase, invocation.Attempt, "warning", fmt.Sprintf("tool-call budget %d exhausted; skipped %d requested calls", maxToolCalls, len(skipped)), "", map[string]any{"max_tool_calls": maxToolCalls, "executed_tool_calls": toolCalls}, countContextItems(messages, invocation.Context)))
+				toolCalls = maxToolCalls
+			}
+			if splitVerdict && turn+1 == maxTurns {
+				toolsClosed = true
+			}
 		}
 
 		if !s.approveContinue(ctx, invocation, maxTurns) {
@@ -480,6 +426,7 @@ func (s *Service) executeCalls(ctx context.Context, invocation domain.AgentInvoc
 					duplicateMu.Lock()
 					if cached, ok := duplicateResults[specs[idx].DuplicateKey]; ok {
 						duplicateMu.Unlock()
+						cached.ToolCallID = executable[idx].call.ID
 						results[idx] = cached
 						events[idx] = []domain.ExecutionEvent{
 							s.newEvent(invocation.RunID, invocation.ParentRunID, invocation.Agent.ID, "duplicate_suppressed", invocation.Phase, invocation.Attempt, "done", executable[idx].call.Name, "", map[string]any{"duplicate_key": specs[idx].DuplicateKey}, countContextItems(invocation.Messages, invocation.Context)),
@@ -552,6 +499,18 @@ func (s *Service) prepareExecutableCalls(agent domain.AgentSpec, calls []domain.
 
 	for _, call := range calls {
 		item := executableCall{call: call, definition: definitions[call.Name]}
+		if session.offered != nil {
+			if _, ok := session.offered[call.Name]; !ok {
+				item.blockedBy = "tool was not offered for this workflow step"
+				executable = append(executable, item)
+				continue
+			}
+		}
+		if agent.WorkflowManaged && isDelegationTool(call.Name) {
+			item.blockedBy = "the workflow scheduler owns agent selection"
+			executable = append(executable, item)
+			continue
+		}
 		if !allowAgentControl && isAgentControlTool(call.Name) {
 			item.blockedBy = "ephemeral agents cannot delegate, create agents, or enable capabilities"
 			executable = append(executable, item)
@@ -619,7 +578,7 @@ func (s *Service) executeOne(ctx context.Context, invocation domain.AgentInvocat
 	case item.ephemeral != nil:
 		ephemeral := s.ephemeralSpec(invocation.Agent)
 		result, err := s.runAgent(ctx, domain.AgentInvocation{
-			RunID:       s.nextRunID("ephemeral"),
+			RunID:       newRuntimeID("ephemeral"),
 			ParentRunID: invocation.RunID,
 			RootRunID:   invocation.RootRunID,
 			Agent:       s.resolveModel(ephemeral, invocation.Model),
@@ -666,14 +625,17 @@ func (s *Service) scheduleSpecForExecutable(ctx context.Context, agent domain.Ag
 }
 
 func (s *Service) notifyToolEvent(ctx context.Context, event domain.ToolEvent) {
-	if s.observer != nil {
-		s.observer.OnToolEvent(ctx, event)
+	s.mu.Lock()
+	observer := s.observer
+	s.mu.Unlock()
+	if observer != nil {
+		observer.OnToolEvent(ctx, event)
 	}
 }
 
 func (s *Service) executeDelegation(ctx context.Context, invocation domain.AgentInvocation, target domain.AgentSpec, call domain.ToolCall, handoff bool, depth int) (domain.Message, *domain.AgentResult, []domain.ExecutionEvent, error) {
 	child := domain.AgentInvocation{
-		RunID:       s.nextRunID(target.ID),
+		RunID:       newRuntimeID(target.ID),
 		ParentRunID: invocation.RunID,
 		RootRunID:   invocation.RootRunID,
 		Agent:       s.resolveModel(target, invocation.Model),
@@ -703,6 +665,9 @@ func (s *Service) executeDelegation(ctx context.Context, invocation domain.Agent
 func (s *Service) agentToolDefinitions(current domain.AgentSpec) []domain.ToolDefinition {
 	if current.ID == "ephemeral" {
 		return nil
+	}
+	if current.WorkflowManaged {
+		return []domain.ToolDefinition{capabilityListDefinition(), capabilityEnableDefinition()}
 	}
 	tools := make([]domain.ToolDefinition, 0, len(s.catalog.List())+3)
 	for _, spec := range s.catalog.List() {
@@ -858,11 +823,14 @@ func (s *Service) ephemeralSpec(parent domain.AgentSpec) domain.AgentSpec {
 	}
 }
 
-func isAgentControlTool(name string) bool {
+func isDelegationTool(name string) bool {
 	return strings.HasPrefix(name, "delegate_to_") ||
 		strings.HasPrefix(name, "handoff_to_") ||
-		name == "run_ephemeral_agent" ||
-		name == "list_capabilities" ||
+		name == "run_ephemeral_agent"
+}
+
+func isAgentControlTool(name string) bool {
+	return isDelegationTool(name) || name == "list_capabilities" ||
 		name == "enable_capability"
 }
 
@@ -976,6 +944,9 @@ func definitionMap(defs []domain.ToolDefinition) map[string]domain.ToolDefinitio
 
 func newAgentSession(invocation domain.AgentInvocation) *agentSessionState {
 	enabled := map[string]bool{}
+	if invocation.Agent.WorkflowManaged && !invocation.Agent.ObserveOnly {
+		enabled["task_exec"] = true
+	}
 	for _, capability := range invocation.Context.EnabledCapabilities {
 		enabled[capability] = true
 	}
@@ -985,6 +956,9 @@ func newAgentSession(invocation domain.AgentInvocation) *agentSessionState {
 func visibleTools(agent domain.AgentSpec, defs []domain.ToolDefinition, session *agentSessionState) []domain.ToolDefinition {
 	visible := make([]domain.ToolDefinition, 0, len(defs))
 	for _, def := range defs {
+		if agent.WorkflowManaged && def.Unavailable {
+			continue
+		}
 		if !isCapabilityVisible(agent, def, session) {
 			continue
 		}
@@ -1172,10 +1146,6 @@ func (s *Service) timeoutFor(agent domain.AgentSpec) time.Duration {
 	return s.config.DefaultTimeout
 }
 
-func (s *Service) nextRunID(prefix string) string {
-	return fmt.Sprintf("%s-%d", prefix, s.runCounter.Add(1))
-}
-
 func (s *Service) newEvent(runID, parentRunID, agentID, typ string, phase domain.RunPhase, attempt int, status string, detail string, artifactRef string, metrics map[string]any, contextCount int) domain.ExecutionEvent {
 	event := domain.ExecutionEvent{
 		RunID:        runID,
@@ -1318,8 +1288,8 @@ func (s *Service) modelStreamHandler(invocation domain.AgentInvocation, contextC
 }
 
 func (s *Service) broadcast(event domain.ExecutionEvent) {
-	if s.config.TraceSink != nil {
-		_ = s.config.TraceSink.Append(context.Background(), event)
+	if s.trace != nil {
+		_ = s.trace.Append(context.Background(), event)
 	}
 	s.broadcastTransient(event)
 }
@@ -1460,10 +1430,10 @@ func (s *Service) approveContinue(ctx context.Context, invocation domain.AgentIn
 	case "deny":
 		return false
 	}
-	if s.config.Approver == nil {
+	if s.approver == nil {
 		return false
 	}
-	decision, err := s.config.Approver.Approve(ctx, domain.PermissionRequest{
+	decision, err := s.approver.Approve(ctx, domain.PermissionRequest{
 		ToolName:  "agent_turn_limit",
 		Operation: fmt.Sprintf("継続実行 (上限 %d 到達)", maxTurns),
 		Resource:  fmt.Sprintf("%s [%s]", invocation.Agent.ID, invocation.RunID),

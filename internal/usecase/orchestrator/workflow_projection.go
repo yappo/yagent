@@ -10,7 +10,7 @@ import (
 	"yagent/internal/domain"
 )
 
-func buildWorkflowIntentSnapshot(run *domain.RunState, seed durableRunSeed, at time.Time) (domain.WorkflowSnapshot, error) {
+func buildWorkflowIntentSnapshot(run *domain.RunState, input domain.WorkflowInputArtifactPayload, managerOnly bool, at time.Time) (domain.WorkflowSnapshot, error) {
 	if run == nil || run.WorkflowID == "" || run.ConversationID == "" || run.ConversationTurnID == "" {
 		return domain.WorkflowSnapshot{}, fmt.Errorf("run identity is incomplete")
 	}
@@ -25,22 +25,11 @@ func buildWorkflowIntentSnapshot(run *domain.RunState, seed durableRunSeed, at t
 			intentArtifacts = append(intentArtifacts, artifact)
 		}
 	}
-	artifacts, err := cloneWorkflowArtifacts(intentArtifacts)
-	if err != nil {
-		return domain.WorkflowSnapshot{}, err
-	}
-	inputArtifact := newWorkflowInputArtifact(run, domain.WorkflowInputArtifactPayload{
-		Messages:            cloneMessages(seed.messages),
-		Model:               seed.model,
-		Profile:             seed.profile,
-		EnabledCapabilities: append([]string(nil), seed.capabilities...),
-		Stream:              seed.stream,
-	})
+	inputArtifact := newWorkflowInputArtifact(run, input)
 	if err := domain.ValidateArtifactPayload(inputArtifact); err != nil {
 		return domain.WorkflowSnapshot{}, err
 	}
-	artifacts = append(artifacts, inputArtifact)
-	artifacts, err = cloneWorkflowArtifacts(artifacts)
+	artifacts, err := cloneWorkflowArtifacts(append(intentArtifacts, inputArtifact))
 	if err != nil {
 		return domain.WorkflowSnapshot{}, err
 	}
@@ -48,6 +37,8 @@ func buildWorkflowIntentSnapshot(run *domain.RunState, seed durableRunSeed, at t
 		ID:                run.WorkflowID,
 		Conversation:      domain.ConversationReference{ConversationID: run.ConversationID, TurnID: run.ConversationTurnID},
 		RootGoal:          run.UserGoal,
+		ManagerOnly:       managerOnly,
+		SingleWorker:      run.SingleWorker,
 		InputArtifactRefs: []domain.ArtifactReference{{ID: inputArtifact.ID, Kind: inputArtifact.Kind, Name: inputArtifact.Name}},
 		CreatedAt:         run.CreatedAt,
 	})
@@ -118,120 +109,33 @@ func buildWorkflowPlanAttachment(snapshot domain.WorkflowSnapshot, run *domain.R
 	}, nil
 }
 
-func buildInitialWorkflowSnapshot(run *domain.RunState, seed durableRunSeed, at time.Time) (domain.WorkflowSnapshot, error) {
-	if run == nil || run.WorkflowID == "" || run.ConversationID == "" || run.ConversationTurnID == "" {
-		return domain.WorkflowSnapshot{}, fmt.Errorf("run identity is incomplete")
-	}
-	if run.ExecutionPlan == nil || len(run.WorkUnits) == 0 || run.CreatedAt.IsZero() || at.IsZero() || at.Before(run.CreatedAt) {
-		return domain.WorkflowSnapshot{}, fmt.Errorf("planned run, work units, and valid lifecycle times are required")
-	}
-
-	artifacts, err := cloneWorkflowArtifacts(run.Artifacts)
-	if err != nil {
-		return domain.WorkflowSnapshot{}, err
-	}
-	graphRefs := latestWorkflowArtifactReference(artifacts, "execution_plan")
-	if len(graphRefs) == 0 {
-		return domain.WorkflowSnapshot{}, fmt.Errorf("execution plan artifact is required")
-	}
-	inputArtifact := newWorkflowInputArtifact(run, domain.WorkflowInputArtifactPayload{
-		Messages:            cloneMessages(seed.messages),
-		Model:               seed.model,
-		Profile:             seed.profile,
-		EnabledCapabilities: append([]string(nil), seed.capabilities...),
-		Stream:              seed.stream,
-	})
-	if err := domain.ValidateArtifactPayload(inputArtifact); err != nil {
-		return domain.WorkflowSnapshot{}, err
-	}
-	artifacts = append(artifacts, inputArtifact)
-	inputRefs := []domain.ArtifactReference{{ID: inputArtifact.ID, Kind: inputArtifact.Kind, Name: inputArtifact.Name}}
-
-	unitIDs := make([]domain.DurableWorkUnitID, 0, len(run.WorkUnits))
-	units := make([]domain.DurableWorkUnit, 0, len(run.WorkUnits))
-	seen := make(map[domain.DurableWorkUnitID]struct{}, len(run.WorkUnits))
-	for _, item := range run.WorkUnits {
-		if item.Status != "pending" {
-			return domain.WorkflowSnapshot{}, fmt.Errorf("initial work unit %q must be pending, got %q", item.ID, item.Status)
+func referencedArtifact(artifacts []domain.RunArtifact, refs []domain.ArtifactReference, kind string) (domain.RunArtifact, bool) {
+	for _, ref := range refs {
+		for _, artifact := range artifacts {
+			if artifact.ID == ref.ID && artifact.Kind == kind {
+				return artifact, true
+			}
 		}
-		id := domain.DurableWorkUnitID(item.ID)
-		if _, exists := seen[id]; exists {
-			return domain.WorkflowSnapshot{}, fmt.Errorf("duplicate initial work unit %q", id)
-		}
-		seen[id] = struct{}{}
-		unit, err := domain.NewDurableWorkUnit(domain.DurableWorkUnitInput{
-			ID:                id,
-			WorkflowID:        run.WorkflowID,
-			Kind:              item.Kind,
-			Phase:             item.Phase,
-			Role:              item.Role,
-			Task:              item.Task,
-			Attempt:           item.Attempt,
-			Source:            item.Source,
-			SourceLimit:       sourceLimit(item.Source),
-			SideEffectClass:   item.SideEffectClass,
-			DuplicateKey:      item.DuplicateKey,
-			InputArtifactRefs: item.ArtifactRefs,
-			ReadSet:           item.ReadSet,
-			WriteSet:          item.WriteSet,
-			Dependencies:      durableDependencyIDs(item.DependsOn),
-		})
-		if err != nil {
-			return domain.WorkflowSnapshot{}, fmt.Errorf("initial work unit %q: %w", item.ID, err)
-		}
-		unitIDs = append(unitIDs, id)
-		units = append(units, unit)
 	}
-
-	workflow, err := domain.NewWorkflow(domain.WorkflowInput{
-		ID:                run.WorkflowID,
-		Conversation:      domain.ConversationReference{ConversationID: run.ConversationID, TurnID: run.ConversationTurnID},
-		RootGoal:          run.UserGoal,
-		InputArtifactRefs: inputRefs,
-		GraphArtifactRefs: graphRefs,
-		WorkUnitIDs:       unitIDs,
-		CreatedAt:         run.CreatedAt,
-	})
-	if err != nil {
-		return domain.WorkflowSnapshot{}, err
-	}
-	workflow.UpdatedAt = at
-	snapshot := domain.WorkflowSnapshot{Workflow: workflow, WorkUnits: units, Artifacts: artifacts}
-	if err := domain.ValidateWorkflowSnapshot(snapshot); err != nil {
-		return domain.WorkflowSnapshot{}, err
-	}
-	return snapshot, nil
+	return domain.RunArtifact{}, false
 }
 
-func durableRunSeedFromSnapshot(snapshot domain.WorkflowSnapshot) (durableRunSeed, error) {
-	artifacts := make(map[string]domain.RunArtifact, len(snapshot.Artifacts))
-	for _, artifact := range snapshot.Artifacts {
-		artifacts[artifact.ID] = artifact
+func workflowInputFromSnapshot(snapshot domain.WorkflowSnapshot) (domain.WorkflowInputArtifactPayload, error) {
+	var input domain.WorkflowInputArtifactPayload
+	artifact, ok := referencedArtifact(snapshot.Artifacts, snapshot.Workflow.InputArtifactRefs, "workflow_input")
+	if !ok {
+		return input, fmt.Errorf("workflow %q has no referenced workflow_input artifact", snapshot.Workflow.ID)
 	}
-	for _, ref := range snapshot.Workflow.InputArtifactRefs {
-		artifact, ok := artifacts[ref.ID]
-		if !ok || artifact.Kind != "workflow_input" {
-			continue
-		}
-		var payload domain.WorkflowInputArtifactPayload
-		if err := json.Unmarshal(artifact.Payload, &payload); err != nil {
-			return durableRunSeed{}, fmt.Errorf("decode workflow input artifact %q: %w", artifact.ID, err)
-		}
-		if len(payload.Messages) == 0 {
-			return durableRunSeed{}, fmt.Errorf("workflow input artifact %q has no messages", artifact.ID)
-		}
-		return durableRunSeed{
-			messages:     cloneMessages(payload.Messages),
-			model:        payload.Model,
-			profile:      payload.Profile,
-			capabilities: append([]string(nil), payload.EnabledCapabilities...),
-			stream:       payload.Stream,
-		}, nil
+	if err := json.Unmarshal(artifact.Payload, &input); err != nil {
+		return input, fmt.Errorf("decode workflow input artifact %q: %w", artifact.ID, err)
 	}
-	return durableRunSeed{}, fmt.Errorf("workflow %q has no referenced workflow_input artifact", snapshot.Workflow.ID)
+	if len(input.Messages) == 0 {
+		return input, fmt.Errorf("workflow input artifact %q has no messages", artifact.ID)
+	}
+	return input, nil
 }
 
-func projectRunState(snapshot domain.WorkflowSnapshot) (*domain.RunState, error) {
+func projectRunState(snapshot domain.WorkflowSnapshot, input domain.WorkflowInputArtifactPayload) (*domain.RunState, error) {
 	if err := domain.ValidateWorkflowSnapshot(snapshot); err != nil {
 		return nil, err
 	}
@@ -241,19 +145,23 @@ func projectRunState(snapshot domain.WorkflowSnapshot) (*domain.RunState, error)
 	}
 	phase, attempt := projectedWorkflowPosition(snapshot)
 	run := &domain.RunState{
-		ID:                 string(snapshot.Workflow.ID),
-		RootRunID:          string(snapshot.Workflow.ID),
-		ConversationID:     snapshot.Workflow.Conversation.ConversationID,
-		ConversationTurnID: snapshot.Workflow.Conversation.TurnID,
-		WorkflowID:         snapshot.Workflow.ID,
-		WorkflowRevision:   snapshot.Workflow.Revision,
-		Status:             projectedRunStatus(snapshot.Workflow.Status),
-		CurrentPhase:       phase,
-		Attempt:            attempt,
-		UserGoal:           snapshot.Workflow.RootGoal,
-		Artifacts:          artifacts,
-		CreatedAt:          snapshot.Workflow.CreatedAt,
-		UpdatedAt:          snapshot.Workflow.UpdatedAt,
+		ID:                  string(snapshot.Workflow.ID),
+		RootRunID:           string(snapshot.Workflow.ID),
+		SingleWorker:        snapshot.Workflow.SingleWorker,
+		ConversationID:      snapshot.Workflow.Conversation.ConversationID,
+		ConversationTurnID:  snapshot.Workflow.Conversation.TurnID,
+		WorkflowID:          snapshot.Workflow.ID,
+		WorkflowRevision:    snapshot.Workflow.Revision,
+		Status:              projectedRunStatus(snapshot.Workflow.Status),
+		CurrentPhase:        phase,
+		Attempt:             attempt,
+		UserGoal:            snapshot.Workflow.RootGoal,
+		Artifacts:           artifacts,
+		Messages:            cloneMessages(input.Messages),
+		Profile:             input.Profile,
+		EnabledCapabilities: append([]string(nil), input.EnabledCapabilities...),
+		CreatedAt:           snapshot.Workflow.CreatedAt,
+		UpdatedAt:           snapshot.Workflow.UpdatedAt,
 	}
 	for _, item := range snapshot.WorkUnits {
 		run.WorkUnits = append(run.WorkUnits, domain.WorkUnit{
@@ -278,7 +186,27 @@ func projectRunState(snapshot domain.WorkflowSnapshot) (*domain.RunState, error)
 			run.KnownFailures = appendUnique(run.KnownFailures, item.Outcome.Reason)
 		}
 	}
-	projectWorkflowArtifacts(run)
+	if artifact, ok := referencedArtifact(artifacts, snapshot.Workflow.GraphArtifactRefs, "execution_plan"); ok {
+		var payload domain.ExecutionPlanArtifactPayload
+		if err := json.Unmarshal(artifact.Payload, &payload); err != nil {
+			return nil, fmt.Errorf("decode workflow plan artifact %q: %w", artifact.ID, err)
+		}
+		run.ExecutionPlan = payload.Plan
+		run.Plan = planNodesFromExecutionPlan(payload.Plan)
+	}
+	projectVerificationReports(run)
+	durableProjectReviewFindings(snapshot, run)
+	for _, artifact := range snapshot.Artifacts {
+		if artifact.Kind == "execution" || artifact.Kind == "recovery" {
+			run.Messages = evidenceMessages(run.Messages, strings.Join([]string{
+				"Agent result:",
+				"agent_id: " + fallbackString(artifact.AgentID, "unknown"),
+				"phase: " + string(artifact.Phase),
+				"content:",
+				artifact.Text,
+			}, "\n"))
+		}
+	}
 	run.Checkpoints = []domain.RunCheckpoint{{
 		ID:        fmt.Sprintf("workflow-revision-%d", snapshot.Workflow.Revision),
 		Phase:     run.CurrentPhase,
@@ -290,36 +218,64 @@ func projectRunState(snapshot domain.WorkflowSnapshot) (*domain.RunState, error)
 	return run, nil
 }
 
-func projectWorkflowArtifacts(run *domain.RunState) {
+func projectVerificationReports(run *domain.RunState) {
 	for _, artifact := range run.Artifacts {
-		switch artifact.Kind {
-		case "workflow_input":
-			var payload domain.WorkflowInputArtifactPayload
-			if json.Unmarshal(artifact.Payload, &payload) == nil {
-				run.Messages = cloneMessages(payload.Messages)
-				run.Profile = payload.Profile
-				run.EnabledCapabilities = append([]string(nil), payload.EnabledCapabilities...)
+		if artifact.Kind != "test_report" {
+			continue
+		}
+		var payload domain.TestReportArtifactPayload
+		if json.Unmarshal(artifact.Payload, &payload) != nil {
+			continue
+		}
+		for _, entry := range payload.Entries {
+			run.Verification = append(run.Verification, domain.VerificationResult{
+				Attempt: entryAttempt(payload.Attempt), SourceAgent: entry.AgentID, Status: entry.Status,
+				Summary: entry.Summary, RepairBrief: entry.RepairBrief, ArtifactID: fallbackString(entry.ArtifactID, artifact.ID), CreatedAt: artifact.CreatedAt,
+			})
+		}
+		for _, failure := range payload.KnownFail {
+			run.KnownFailures = appendUnique(run.KnownFailures, failure)
+		}
+	}
+}
+
+func durableProjectReviewFindings(snapshot domain.WorkflowSnapshot, run *domain.RunState) {
+	if run == nil {
+		return
+	}
+	known := make(map[string]struct{}, len(run.Verification))
+	for _, result := range run.Verification {
+		if result.ArtifactID != "" {
+			known[result.ArtifactID] = struct{}{}
+		}
+	}
+	artifacts := make(map[string]domain.RunArtifact, len(snapshot.Artifacts))
+	for _, artifact := range snapshot.Artifacts {
+		artifacts[artifact.ID] = artifact
+	}
+	for _, unit := range snapshot.WorkUnits {
+		if unit.Outcome == nil {
+			continue
+		}
+		for _, ref := range unit.Outcome.ArtifactRefs {
+			artifact, ok := artifacts[ref.ID]
+			if !ok || artifact.Kind != "review_findings" {
+				continue
 			}
-		case "execution_plan":
-			var payload domain.ExecutionPlanArtifactPayload
-			if json.Unmarshal(artifact.Payload, &payload) == nil && payload.Plan != nil {
-				run.ExecutionPlan = payload.Plan
-				run.Plan = planNodesFromExecutionPlan(payload.Plan)
+			if _, exists := known[artifact.ID]; exists {
+				continue
 			}
-		case "test_report":
-			var payload domain.TestReportArtifactPayload
+			var payload domain.ReviewFindingsArtifactPayload
 			if json.Unmarshal(artifact.Payload, &payload) != nil {
 				continue
 			}
-			for _, entry := range payload.Entries {
-				run.Verification = append(run.Verification, domain.VerificationResult{
-					Attempt: entryAttempt(payload.Attempt), SourceAgent: entry.AgentID, Status: entry.Status,
-					Summary: entry.Summary, RepairBrief: entry.RepairBrief, ArtifactID: fallbackString(entry.ArtifactID, artifact.ID), CreatedAt: artifact.CreatedAt,
-				})
+			payload.Result.Attempt = entryAttempt(unit.Attempt)
+			payload.Result.ArtifactID = artifact.ID
+			if payload.Result.CreatedAt.IsZero() {
+				payload.Result.CreatedAt = artifact.CreatedAt
 			}
-			for _, failure := range payload.KnownFail {
-				run.KnownFailures = appendUnique(run.KnownFailures, failure)
-			}
+			run.Verification = append(run.Verification, payload.Result)
+			known[artifact.ID] = struct{}{}
 		}
 	}
 }

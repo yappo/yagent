@@ -1,10 +1,11 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"sync"
 
 	"yagent/internal/domain"
@@ -15,27 +16,37 @@ const workflowCommitAttempts = 8
 type workflowTransition func(domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error)
 type workflowCommandApplied func(domain.WorkflowSnapshot) bool
 
+type workflowCoordinator struct {
+	store domain.DurableWorkflowStore
+	mu    sync.Mutex
+	locks map[domain.WorkflowID]*workflowLockEntry
+}
+
+func newWorkflowCoordinator(store domain.DurableWorkflowStore) workflowCoordinator {
+	return workflowCoordinator{store: store, locks: make(map[domain.WorkflowID]*workflowLockEntry)}
+}
+
 type workflowLockEntry struct {
 	mu   sync.Mutex
 	refs int
 }
 
-func (s *Service) createWorkflowSnapshot(ctx context.Context, snapshot domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
-	if s.config.WorkflowStore == nil {
+func (c *workflowCoordinator) create(ctx context.Context, snapshot domain.WorkflowSnapshot) (domain.WorkflowSnapshot, error) {
+	if c.store == nil {
 		return domain.WorkflowSnapshot{}, fmt.Errorf("durable workflow store is required")
 	}
 	if err := domain.ValidateWorkflowSnapshot(snapshot); err != nil {
 		return domain.WorkflowSnapshot{}, err
 	}
-	unlock := s.lockWorkflow(snapshot.Workflow.ID)
+	unlock := c.lock(snapshot.Workflow.ID)
 	defer unlock()
 
-	err := s.config.WorkflowStore.CommitWorkflowSnapshot(ctx, 0, snapshot)
+	err := c.store.CommitWorkflowSnapshot(ctx, 0, snapshot)
 	if err == nil {
 		return snapshot, nil
 	}
-	committed, loadErr := s.config.WorkflowStore.LoadWorkflowSnapshot(ctx, snapshot.Workflow.ID)
-	if loadErr == nil && reflect.DeepEqual(committed, snapshot) {
+	committed, loadErr := c.store.LoadWorkflowSnapshot(ctx, snapshot.Workflow.ID)
+	if loadErr == nil && sameStoredSnapshot(committed, snapshot) {
 		return committed, nil
 	}
 	if loadErr != nil && !errors.Is(loadErr, domain.ErrWorkflowNotFound) {
@@ -44,14 +55,25 @@ func (s *Service) createWorkflowSnapshot(ctx context.Context, snapshot domain.Wo
 	return domain.WorkflowSnapshot{}, err
 }
 
-func (s *Service) commitWorkflowTransition(ctx context.Context, workflowID domain.WorkflowID, transition workflowTransition, applied workflowCommandApplied) (domain.WorkflowSnapshot, error) {
-	if s.config.WorkflowStore == nil {
+// The file store serializes times and JSON payloads. Compare their persisted
+// representation after an ambiguous commit, including every artifact and unit.
+func sameStoredSnapshot(left, right domain.WorkflowSnapshot) bool {
+	a, err := json.Marshal(left)
+	if err != nil {
+		return false
+	}
+	b, err := json.Marshal(right)
+	return err == nil && bytes.Equal(a, b)
+}
+
+func (c *workflowCoordinator) update(ctx context.Context, workflowID domain.WorkflowID, transition workflowTransition, applied workflowCommandApplied) (domain.WorkflowSnapshot, error) {
+	if c.store == nil {
 		return domain.WorkflowSnapshot{}, fmt.Errorf("durable workflow store is required")
 	}
 	if transition == nil || applied == nil {
 		return domain.WorkflowSnapshot{}, fmt.Errorf("workflow transition and applied predicate are required")
 	}
-	unlock := s.lockWorkflow(workflowID)
+	unlock := c.lock(workflowID)
 	defer unlock()
 
 	var lastConflict error
@@ -59,7 +81,7 @@ func (s *Service) commitWorkflowTransition(ctx context.Context, workflowID domai
 		if err := ctx.Err(); err != nil {
 			return domain.WorkflowSnapshot{}, err
 		}
-		current, err := s.config.WorkflowStore.LoadWorkflowSnapshot(ctx, workflowID)
+		current, err := c.store.LoadWorkflowSnapshot(ctx, workflowID)
 		if err != nil {
 			return domain.WorkflowSnapshot{}, err
 		}
@@ -76,12 +98,12 @@ func (s *Service) commitWorkflowTransition(ctx context.Context, workflowID domai
 		if err := domain.ValidateWorkflowSnapshot(next); err != nil {
 			return domain.WorkflowSnapshot{}, err
 		}
-		err = s.config.WorkflowStore.CommitWorkflowSnapshot(ctx, current.Workflow.Revision, next)
+		err = c.store.CommitWorkflowSnapshot(ctx, current.Workflow.Revision, next)
 		if err == nil {
 			return next, nil
 		}
 
-		committed, loadErr := s.config.WorkflowStore.LoadWorkflowSnapshot(ctx, workflowID)
+		committed, loadErr := c.store.LoadWorkflowSnapshot(ctx, workflowID)
 		if loadErr == nil && applied(committed) {
 			return committed, nil
 		}
@@ -97,23 +119,23 @@ func (s *Service) commitWorkflowTransition(ctx context.Context, workflowID domai
 	return domain.WorkflowSnapshot{}, fmt.Errorf("workflow %q commit did not converge after %d attempts: %w", workflowID, workflowCommitAttempts, lastConflict)
 }
 
-func (s *Service) lockWorkflow(workflowID domain.WorkflowID) func() {
-	s.workflowMu.Lock()
-	entry := s.workflowLocks[workflowID]
+func (c *workflowCoordinator) lock(workflowID domain.WorkflowID) func() {
+	c.mu.Lock()
+	entry := c.locks[workflowID]
 	if entry == nil {
 		entry = &workflowLockEntry{}
-		s.workflowLocks[workflowID] = entry
+		c.locks[workflowID] = entry
 	}
 	entry.refs++
-	s.workflowMu.Unlock()
+	c.mu.Unlock()
 	entry.mu.Lock()
 	return func() {
 		entry.mu.Unlock()
-		s.workflowMu.Lock()
+		c.mu.Lock()
 		entry.refs--
 		if entry.refs == 0 {
-			delete(s.workflowLocks, workflowID)
+			delete(c.locks, workflowID)
 		}
-		s.workflowMu.Unlock()
+		c.mu.Unlock()
 	}
 }
